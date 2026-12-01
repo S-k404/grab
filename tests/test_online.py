@@ -119,3 +119,27 @@ def test_youtube_4k_clip_is_compatible_with_cover_art(out):
     assert cover, "thumbnail wasn't embedded"
     assert 9 < duration(f) < 11.5
     assert any("SponsorBlock" in l for l in job.log)
+
+
+def test_listing_a_youtube_playlist(tmp_path):
+    from grab.core import Options
+    from grab.listing import list_items
+    url = "https://www.youtube.com/playlist?list=PLbpi6ZahtOH6Blw3RGYpWkSByi_T7Rygb"
+    r = list_items(url, Options(out_dir=str(tmp_path)), 0, 3)
+    assert r["kind"] == "list" and r["next"] == 3 and [i["n"] for i in r["items"]] == [1, 2, 3]
+    assert all(i["kind"] == "video" and "watch?v=" in i["url"] and i["thumb"].startswith("https://") for i in r["items"])
+    assert not list(tmp_path.iterdir())                       # listing downloads nothing
+
+
+def test_listing_a_subreddit(tmp_path):
+    from grab.core import Options
+    from grab.listing import list_items
+    try:
+        r = list_items("https://www.reddit.com/r/wallpapers/", Options(out_dir=str(tmp_path)), 0, 5)
+    except RuntimeError as e:
+        if "blocked" in str(e) or "login" in str(e):
+            pytest.skip(f"Reddit refuses logged-out requests from this network: {e}")
+        raise
+    assert r["kind"] == "list" and r["title"] == "r/wallpapers" and 0 < len(r["items"]) <= 5
+    assert all(i["url"].startswith("https://") and i["page"].startswith("https://www.reddit.com/") for i in r["items"])
+    assert not list(tmp_path.iterdir())

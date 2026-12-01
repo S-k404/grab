@@ -4,21 +4,27 @@ Used by Grab.app (inside a native window) and by `grab-gui` (in your browser).""
 from __future__ import annotations
 
 import argparse
+import collections
+import dataclasses
+import hmac
 import json
 import mimetypes
 import os
+import secrets
 import signal
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import __version__
-from .core import BROWSER_NAMES, BROWSERS, MODES, QUALITIES, Manager, Options, installed_browsers, tool_status
+from .core import (BROWSER_NAMES, BROWSERS, MODES, QUALITIES, USER_AGENT, Manager, Options, installed_browsers,
+                   is_collection, parse_urls, tool_status, unwrap_url)
 from .schedule import Scheduler
 from .updater import Updater
 from .watch import Watcher
@@ -70,13 +76,15 @@ class State:
     updater: Updater
     scheduler: Scheduler
     watcher: Watcher
+    # the last few things the picker listed: {id: {"source": url, "thumbs": {item id: url}}}, for /api/pickthumb
+    listings: collections.OrderedDict = collections.OrderedDict()
+    listings_lock = threading.Lock()
 
     @classmethod
     def send_key(cls) -> str:
         """Private key for 'Send to Grab' links: links carrying it download right away, without asking."""
         prefs = cls.prefs()
         if not prefs.get("send_key"):
-            import secrets
             prefs["send_key"] = secrets.token_urlsafe(16)
             cls.save_prefs(prefs)
         return prefs["send_key"]
@@ -108,6 +116,115 @@ def _open(path: str, reveal: bool):
         subprocess.Popen(["explorer", "/select,", str(p)] if reveal else ["explorer", str(p)])
     else:
         subprocess.Popen(["xdg-open", str(p.parent if reveal else p)])
+
+
+# ---- picking: a subreddit, profile, channel, playlist or gallery opens the picker instead of downloading ----
+
+def _pick_first(urls: list[str], opts: Options) -> tuple[list[str], list[str]]:
+    """(links to download now, links to let you pick from). "Only items" and "Direct file" already say what to get."""
+    if State.prefs().get("pick_first", True) is False or opts.mode == "direct" or opts.items:
+        return urls, []
+    return [u for u in urls if not is_collection(u)], [u for u in urls if is_collection(u)]
+
+
+def _pick_path(url: str) -> str:
+    """The GUI address that opens the picker for this link. The key shows Grab made it (a link some website
+    made up only pre-fills, like /add)."""
+    return f"/#pick={urllib.parse.quote(url, safe='')}&key={urllib.parse.quote(State.send_key(), safe='')}"
+
+
+def _remember_listing(listing_id: str, result: dict) -> str:
+    with State.listings_lock:
+        entry = State.listings.get(listing_id)
+        if not entry or entry["source"] != result["source"]:  # not "Load more" of one we have
+            listing_id, entry = secrets.token_urlsafe(12), {"source": result["source"], "thumbs": {}}
+        entry["thumbs"].update({i["id"]: i["thumb"] for i in result["items"] if i["thumb"]})
+        State.listings[listing_id] = entry
+        State.listings.move_to_end(listing_id)
+        while len(State.listings) > 5:
+            State.listings.popitem(last=False)
+    return listing_id
+
+
+def _image_type(data: bytes, ctype: str) -> str:
+    """The picture type of these bytes, or "" (never SVG: it can run scripts)."""
+    for magic, kind in ((b"\xff\xd8\xff", "image/jpeg"), (b"\x89PNG", "image/png"), (b"GIF8", "image/gif")):
+        if data.startswith(magic):
+            return kind
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[4:12] in (b"ftypavif", b"ftypavis"):
+        return "image/avif"
+    ctype = ctype.split(";")[0].strip().lower()
+    return ctype if ctype in ("image/bmp", "image/tiff", "image/heic") else ""
+
+
+def _pick_thumb(handler: "Handler", q: dict):
+    """A picker thumbnail for sites that refuse hotlinking (Pixiv, some boorus): fetched here with the listed
+    page as Referer. Only addresses a recent listing returned are ever fetched - this is not an open proxy."""
+    entry = State.listings.get((q.get("l") or [""])[0])
+    url = entry and entry["thumbs"].get((q.get("i") or [""])[0])
+    if not url or not url.startswith(("http://", "https://")):
+        return handler._send(404, {"error": "no thumbnail"})
+    limit = 8 * 1024 * 1024
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
+                                                   "Referer": urllib.parse.quote(entry["source"], safe=":/?&=#%+,;@!")})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data, ctype = r.read(limit + 1), r.headers.get("Content-Type", "")
+    except Exception:  # noqa: BLE001 - the picker shows an icon instead
+        return handler._send(502, {"error": "couldn't fetch the thumbnail"})
+    kind = _image_type(data, ctype)
+    if not kind or len(data) > limit:
+        return handler._send(404, {"error": "not a picture"})
+    handler._send(200, data, kind, {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox"})
+
+
+def _add_picked(page: str, title: str, items, base_opts: Options, ua: str = "", heading: str = "{n} picked from {name}",
+                now: bool = False):
+    """Download exactly these [{url, page, kind, name}]: what you ticked in the picker, or in the extension's
+    "Everything on page". One row in the list, saved in a folder named after the page. Files (pictures, plain
+    videos) are fetched as they are, each under its own name; posts, and videos that are a web page, go through
+    the normal pipeline, so Reddit video keeps its sound and a gallery post comes whole."""
+    from .core import _ONE_FILE_EXTS, _ext, batch_names
+    page = page if page.startswith(("http://", "https://")) else ""
+    files, streams, posts, hints, seen = [], [], [], {}, set()
+    for i in (items if isinstance(items, list) else [])[:2000]:
+        url = unwrap_url(str(i.get("url") or "")) if isinstance(i, dict) else ""
+        if not url.startswith(("http://", "https://")) or url in seen:
+            continue
+        seen.add(url)
+        kind = i.get("kind") if i.get("kind") in ("video", "audio", "file", "post", "page") else "image"
+        if kind in ("post", "page") or (url == unwrap_url(str(i.get("page") or "")) and _ext(url) not in _ONE_FILE_EXTS):
+            posts.append(url)       # a web page: Grab has to look inside it
+        elif _ext(url) in ("m3u8", "mpd"):
+            streams.append(url)
+        else:
+            files.append((url, kind))
+            hints[url] = str(i.get("name") or "")[:200]
+    if not seen:
+        return None
+    host = urllib.parse.urlparse(page).netloc.removeprefix("www.")
+    folder = (title or host or "page").replace("/", "-").encode()[:80].decode(errors="ignore").strip()
+    headers = {**(base_opts.headers or {}), **({"User-Agent": ua} if ua else {})}
+    own = dict(title="", filename="", items="", scan=0, watch="", subfolder=folder)
+    mode = "auto" if base_opts.mode == "direct" else base_opts.mode
+    batches = [
+        # one plain connection each, named by batch_names
+        ([u for u, _ in files], dataclasses.replace(base_opts, mode="direct", aria2=False, clip="", referer=page,
+                                                    headers=headers, **own), batch_names(files, hints)),
+        (streams, dataclasses.replace(base_opts, mode="auto" if mode == "images" else mode, referer=page,
+                                      headers=headers, **own), {}),
+        (posts, dataclasses.replace(base_opts, mode=mode, referer="", **own), {}),
+    ]
+    batches = [b for b in batches if b[0]]
+    group = State.mgr.add_group(page or batches[0][0][0], heading.format(n=len(seen), name=title or host or "a page"),
+                                batches, thumbnail=next((u for u, k in files if k == "image"), ""))
+    if now:
+        for job in State.mgr.snapshot():
+            if job["parent"] == group.id:
+                State.mgr.start_now(job["id"])
+    return group
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -159,13 +276,14 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in ("/", "/index.html"):
             return self._send(200, UI.read_bytes(), "text/html; charset=utf-8")
         if u.path == "/add":
-            # "Send to Grab" bookmarklet. With Grab's private key it downloads right away;
+            # "Send to Grab" bookmarklet. With Grab's private key it downloads right away (or opens the picker);
             # without it (e.g. a link some website made) it only pre-fills the box for you to confirm.
-            import hmac
             link = (q.get("url") or [""])[0]
             if hmac.compare_digest((q.get("key") or [""])[0], State.send_key()) and link.startswith(("http://", "https://")):
                 prefs = State.prefs()
                 opts = Options.from_dict({**State.base_options().to_dict(), **PRESETS.get(prefs.get("preset", "best"), {})})
+                if _pick_first([link], opts)[1]:
+                    return self._send(302, b"", "text/plain", {"Location": _pick_path(link)})
                 State.mgr.add([link], opts)
                 return self._send(302, b"", "text/plain", {"Location": "/#added=" + urllib.parse.quote(link, safe="")})
             return self._send(302, b"", "text/plain", {"Location": "/#add=" + urllib.parse.quote(link, safe="")})
@@ -200,6 +318,8 @@ class Handler(BaseHTTPRequestHandler):
             if not job:
                 return self._send(404, {"error": "no such download"})
             return self._send(200, job_details(job).encode(), "text/plain; charset=utf-8")
+        if u.path == "/api/pickthumb":
+            return _pick_thumb(self, q)
         if u.path.startswith("/api/thumb/"):
             job = State.mgr.get(int(u.path.rsplit("/", 1)[-1] or 0))
             if job and job.thumbnail in job.files and Path(job.thumbnail).is_file():
@@ -246,17 +366,29 @@ class Handler(BaseHTTPRequestHandler):
             opts.out_dir = str(Path(opts.out_dir or State.defaults.out_dir).expanduser())
             if body.get("workers"):
                 mgr.set_workers(body["workers"])
-            jobs = mgr.add(body.get("urls", ""), opts)
+            urls, pick = parse_urls(body.get("urls", "")), []
+            if body.get("pick") is not False:  # false: "Download all", whatever the setting says
+                urls, pick = _pick_first(urls, opts)
+            jobs = mgr.add(urls, opts)
             if body.get("now"):  # "Start right away" even outside the download window
                 for j in jobs:
                     mgr.start_now(j.id)
-            return self._send(200, {"added": len(jobs)})
+            return self._send(200, {"added": len(jobs), **({"pick": pick} if pick else {})})
         if path == "/api/quick_add":
             # menu-bar "Paste Link and Download": your saved format and options, no window needed
             prefs = State.prefs()
             opts = Options.from_dict({**State.base_options().to_dict(), **PRESETS.get(prefs.get("preset", "best"), {})})
-            jobs = mgr.add(body.get("urls", ""), opts)
-            return self._send(200, {"added": len(jobs)})
+            urls, pick = _pick_first(parse_urls(body.get("urls", "")), opts)
+            jobs = mgr.add(urls, opts)
+            return self._send(200, {"added": len(jobs), **({"pick": pick} if pick else {})})
+        if path == "/api/add_picked":  # {"source", "title", "items": [{url, page, kind}], "options"}: the ticked ones
+            opts = Options.from_dict({**State.defaults.to_dict(), **(body.get("options") or {})})
+            opts.out_dir = str(Path(opts.out_dir or State.defaults.out_dir).expanduser())
+            group = _add_picked(str(body.get("source") or ""), str(body.get("title") or "")[:200], body.get("items"), opts,
+                                now=bool(body.get("now")))
+            if not group:
+                return self._send(400, {"error": "nothing to download"})
+            return self._send(200, {"added": group.children, "id": group.id})
         if path == "/api/prefs":
             State.save_prefs(body.get("prefs") or {})
             if body.get("prefs", {}).get("workers"):
@@ -312,6 +444,21 @@ class Handler(BaseHTTPRequestHandler):
                 msg = _clean_err(e)
                 return self._send(200, {"kind": "error", "error": msg, "tip": _tip(msg).strip().removeprefix("Tip: "),
                                         "needs_login": needs_login(msg)})
+        if path == "/api/list":  # what a link holds, for the picker; downloads nothing
+            from .core import _clean_err, _tip, needs_login
+            from .listing import list_items
+            try:
+                urls = parse_urls(str(body.get("url") or ""))
+                if not urls:
+                    raise RuntimeError("that doesn't look like a link")
+                opts = Options.from_dict({**State.base_options().to_dict(), **(body.get("options") or {})})
+                result = list_items(urls[0], opts, body.get("start") or 0, min(int(body.get("count") or 60), 500))
+            except Exception as e:  # noqa: BLE001
+                msg = _clean_err(e)
+                return self._send(200, {"kind": "error", "error": msg, "tip": _tip(msg).strip().removeprefix("Tip: "),
+                                        "needs_login": needs_login(msg)})
+            result["listing"] = _remember_listing(str(body.get("listing") or ""), result)
+            return self._send(200, result)
         if path == "/api/update/check":
             State.updater.request()
             return self._send(200, {"ok": True})
@@ -367,16 +514,27 @@ def _ext_add_impl(handler: Handler):
     url, page = str(body.get("url") or ""), str(body.get("page") or "")
     if not url.startswith(("http://", "https://")):
         return handler._ext_send(400, {"error": "only http(s) links can be downloaded"})
-    if body.get("auto") and State.mgr.has_url(url):  # auto-download: a video you already have isn't fetched twice
+    # auto-download, the hover button and the Reddit buttons: what you already have isn't fetched twice
+    if (body.get("auto") or body.get("once")) and (State.mgr.has_url(url) or State.mgr.has_url(unwrap_url(url))):
         return handler._ext_send(200, {"added": 0, "ids": [], "duplicate": True})
     prefs = State.prefs()
     opts = Options.from_dict({**State.defaults.to_dict(), **prefs, **PRESETS.get(prefs.get("preset", "best"), {})})
     opts.out_dir = str(Path(opts.out_dir or State.defaults.out_dir).expanduser())
+    # a click on a subreddit, profile, playlist...: the extension opens the picker instead
+    if not body.get("auto") and not body.get("direct") and _pick_first([url], opts)[1]:
+        return handler._ext_send(200, {"pick": True, "added": 0, "ids": [], "open": _pick_path(url)})
     if body.get("direct") and url != page:  # a plain video file the browser was playing: yt-dlp can't tell what it is
         from .core import DIRECT_EXTS, _ext
+        from .listing import IMAGE_EXTS
         opts.mode = "direct"
-        if _ext(url) not in DIRECT_EXTS:
-            opts.aria2 = False  # a single plain connection, so it's named by what the file turns out to be
+        # a single plain connection: named by what the file turns out to be, and a picture never "resumes" into
+        # another one that happens to have the same name
+        if _ext(url) not in DIRECT_EXTS or _ext(url) in IMAGE_EXTS:
+            opts.aria2 = False
+        if body.get("kind") == "image":  # the hover button: save it under its own name, and only if it is a picture
+            from .core import batch_names
+            clean = unwrap_url(url)
+            opts.filename = batch_names([(clean, "image")])[clean]
     if url != page:  # a raw stream: it needs the page as Referer, and the page's title as its name
         opts.referer = page if page.startswith("http") else ""
         opts.title = str(body.get("title") or "")[:200]
@@ -402,27 +560,12 @@ def _ext_add_many(handler: Handler):
         body = json.loads(handler.rfile.read(int(handler.headers.get("Content-Length") or 0)) or b"{}")
     except ValueError:
         return handler._ext_send(400, {"error": "bad json"})
-    from .core import batch_names, unwrap_url
-    page, title = str(body.get("page") or ""), str(body.get("title") or "")[:200]
-    items, seen = [], set()
-    for i in (body.get("items") or [])[:2000]:
-        url = unwrap_url(str(i.get("url") or "")) if isinstance(i, dict) else ""
-        if url.startswith(("http://", "https://")) and url not in seen:
-            seen.add(url)
-            items.append((url, "video" if i.get("kind") == "video" else "image"))
-    if not items:
+    prefs = State.prefs()
+    base = Options.from_dict({**State.base_options().to_dict(), **PRESETS.get(prefs.get("preset", "best"), {})})
+    group = _add_picked(str(body.get("page") or ""), str(body.get("title") or "")[:200], body.get("items"), base,
+                        str(body.get("user_agent") or ""), heading="{n} files from {name}")
+    if not group:
         return handler._ext_send(400, {"error": "nothing to download"})
-    opts = State.base_options()
-    opts.mode, opts.aria2, opts.title = "direct", False, ""  # one plain connection each, named by batch_names
-    opts.referer = page if page.startswith(("http://", "https://")) else ""
-    ua = str(body.get("user_agent") or "")
-    if ua:
-        opts.headers = {**(opts.headers or {}), "User-Agent": ua}
-    host = urllib.parse.urlparse(page).netloc.removeprefix("www.")
-    opts.subfolder = (title or host or "page").encode()[:80].decode(errors="ignore").strip()
-    group = State.mgr.add_group(page or items[0][0], f"{len(items)} files from {title or host or 'a page'}",
-                                [([u for u, _ in items], opts, batch_names(items))],
-                                thumbnail=next((u for u, k in items if k == "image"), ""))
     return handler._ext_send(200, {"added": group.children, "id": group.id})
 
 

@@ -8,23 +8,28 @@ sending them makes Grab download playable files named after the page.
 
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
 import json
 import os
 import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from conftest import duration
+from conftest import _Site, duration
 
 EXT_DIR = Path(os.environ.get("GRAB_EXT_DIR") or Path(__file__).resolve().parent.parent / "browser-extension")
 EXT_ID = "hejmghgkkgadcieojoganellldeehhog"
@@ -102,13 +107,13 @@ def grab_server(tmp_path):
     proc.wait(10)
 
 
-@pytest.fixture
-def browser(tmp_path, site):
+@contextlib.contextmanager
+def _running_browser(tmp_path, *extra):
     exe, dbg = _browser(), _free_port()
     proc = subprocess.Popen([exe, "--headless=new", f"--remote-debugging-port={dbg}", f"--user-data-dir={tmp_path / 'profile'}",
                              f"--load-extension={EXT_DIR}", f"--disable-extensions-except={EXT_DIR}",
                              "--no-first-run", "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required",
-                             "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             *extra, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         _wait(lambda: _try_targets(dbg), 20, "browser to start")
         sw = _wait(lambda: next((t for t in _targets(dbg) if t["type"] == "service_worker" and EXT_ID in t["url"]), None),
@@ -120,6 +125,12 @@ def browser(tmp_path, site):
             proc.wait(10)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+@pytest.fixture
+def browser(tmp_path, site):
+    with _running_browser(tmp_path) as running:
+        yield running
 
 
 def _try_targets(port):
@@ -394,6 +405,10 @@ def test_everything_on_the_page(site, browser, grab_server, tmp_path):
     pc.js("document.querySelector('[data-k=video]').click()")
     assert names() == ["ep1.mp4"]
     pc.js("document.querySelector('[data-k=all]').click()")
+    assert pc.js("document.querySelectorAll('.tile.on').length") == 0                                      # you pick
+    assert pc.js("document.querySelector('#getSel').disabled") and pc.js("document.querySelector('#getSel').textContent") == "Download"
+    pc.js("document.querySelector('#selAll').click()")
+    assert pc.js("document.querySelector('#getSel').textContent") == "Download 9"
     pc.js("[...document.querySelectorAll('.tile')].find(t => t.dataset.url.endsWith('bg.jpg')).click()")  # untick one
     assert pc.js("document.querySelector('#getSel').textContent") == "Download 8"
     import base64
@@ -417,6 +432,288 @@ def test_everything_on_the_page(site, browser, grab_server, tmp_path):
                                                   "noext.png", "ep1.mp4"}
     assert (folder / "image.jpg").read_bytes() != (folder / "image (2).jpg").read_bytes()  # two pictures, both kept
     for c in (pc, b, sw):
+        c.close()
+
+
+# ---- the hover button, Alt+Shift+D and the Reddit buttons ----
+
+class Tab:
+    """A page in the test browser, with real (trusted) mouse input."""
+
+    def __init__(self, dbg, url):
+        with urllib.request.urlopen(f"http://127.0.0.1:{dbg}/json/version") as r:
+            browser_ws = CDP(json.load(r)["webSocketDebuggerUrl"])
+        target = browser_ws.call("Target.createTarget", url=url)["targetId"]
+        browser_ws.close()
+        found = _wait(lambda: next((t for t in _targets(dbg) if t["id"] == target), None), 10, url)
+        self.cdp = CDP(found["webSocketDebuggerUrl"])
+        _wait(lambda: self.cdp.js(f"location.href === {json.dumps(url)} && document.readyState === 'complete'"), 20, f"{url} to load")
+        time.sleep(0.5)  # content scripts run once the page is idle
+
+    def move(self, x, y):
+        self.cdp.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+
+    def point_at(self, selector):
+        self.cdp.call("Page.bringToFront")
+        x, y = self.cdp.js(f"(() => {{ const r = document.querySelector({json.dumps(selector)}).getBoundingClientRect(); "
+                           "return [r.x + r.width / 2, r.y + r.height / 2]; })()")
+        self.move(1, 1)
+        self.move(x, y)
+
+    def click_at(self, x, y):
+        for kind in ("mousePressed", "mouseReleased"):
+            self.cdp.call("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", clickCount=1)
+
+    def buttons(self):
+        """The extension's buttons. They sit in closed shadow roots, so only DevTools can look inside."""
+        root = self.cdp.call("DOM.getDocument", depth=-1, pierce=True)["root"]
+        found = []
+
+        def walk(node, inside):
+            attrs = node.get("attributes") or []
+            inside = inside or node.get("localName") == "grab-button" or "data-grab-button" in attrs[::2]
+            if inside and node.get("localName") in ("button", "a"):
+                found.append(node["nodeId"])
+            for kid in node.get("children", []) + node.get("shadowRoots", []):
+                walk(kid, inside)
+
+        walk(root, False)
+        out = []
+        for node_id in found:
+            obj = self.cdp.call("DOM.resolveNode", nodeId=node_id)["object"]["objectId"]
+            info = self.on(obj, "function() { const r = this.getBoundingClientRect(); return {text: this.textContent, "
+                                "visible: r.width > 0, x: r.x + r.width / 2, y: r.y + r.height / 2, top: r.top, right: r.right}; }")
+            out.append({**info, "id": obj})
+        return out
+
+    def on(self, object_id, function):
+        return self.cdp.call("Runtime.callFunctionOn", objectId=object_id, functionDeclaration=function,
+                             returnByValue=True)["result"].get("value")
+
+    def button(self):
+        """The hover button, if it's showing."""
+        return next((b for b in self.buttons() if b["visible"]), None)
+
+    def wait_button(self, text="⬇ Grab"):
+        return _wait(lambda: (lambda b: b if b and b["text"] == text else None)(self.button()), 10, f"the button to say {text!r}")
+
+
+def _jobs(port):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/jobs") as r:
+        return json.load(r)["jobs"]
+
+
+def _finished(port, count):
+    js = _jobs(port)
+    return js if len(js) == count and all(j["status"] in ("done", "error", "skipped") for j in js) else None
+
+
+def _set_prefs(port, prefs):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/prefs", data=json.dumps({"prefs": prefs}).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(req).read()
+
+
+def _connect(sw_target, grab_port):
+    sw = CDP(sw_target["webSocketDebuggerUrl"])
+    sw.js(f"chrome.storage.local.set({{ports: [{grab_port}]}})")  # talk to the test Grab, not your real one
+    assert sw.js("grabCatcher.findGrab()") == grab_port
+    return sw
+
+
+def _tab_id(sw, url):
+    return sw.js(f"chrome.tabs.query({{}}).then(ts => (ts.find(t => t.url === {json.dumps(url)}) || {{}}).id)")
+
+
+def test_hover_button_downloads_what_you_point_at(site, browser, grab_server):
+    dbg, sw_target = browser
+    grab_port, out = grab_server
+    sw = _connect(sw_target, grab_port)
+    tab = Tab(dbg, f"{site}/hover.html")
+
+    # only on pictures and videos that are big enough
+    assert tab.button() is None
+    tab.point_at("#linked img")
+    button = tab.wait_button()
+    box = tab.cdp.js("(() => { const r = document.querySelector('#linked img').getBoundingClientRect(); return [r.top, r.right]; })()")
+    assert box[0] <= button["top"] < box[0] + 30 and box[1] - 30 < button["right"] <= box[1]   # its top-right corner
+    for selector, shows in [("#small img", False), ("#covered .cover", True), ("#text p", False), ("#bg", True), ("#video video", True)]:
+        tab.point_at(selector)
+        if shows:
+            tab.wait_button()
+        else:
+            _wait(lambda: tab.button() is None, 10, f"no button on {selector}")
+
+    # a page can't press it for you
+    tab.point_at("#linked img")
+    tab.on(tab.wait_button()["id"], "function() { this.click(); this.dispatchEvent(new MouseEvent('click', {bubbles: true})); }")
+    time.sleep(1.5)
+    assert _jobs(grab_port) == []
+
+    # a real click: the full-size picture behind the thumbnail, under its own name
+    button = tab.wait_button()
+    tab.click_at(button["x"], button["y"])
+    tab.wait_button("✓ Added")
+    assert tab.cdp.js("location.pathname") == "/hover.html"                 # the picture's link wasn't followed
+    (job,) = _wait(lambda: _finished(grab_port, 1), 60, "Grab to download the picture")
+    assert job["status"] == "done", (job["error"], job["log"])
+    assert job["url"] == f"{site}/files/pics/wide.jpg" and job["mode"] == "direct"
+    assert Path(job["files"][-1]) == out / "127.0.0.1" / "wide.jpg"
+
+    # the same one again
+    tab.point_at("#text p")
+    _wait(lambda: tab.button() is None, 10, "the button to go")
+    tab.point_at("#linked img")
+    button = tab.wait_button()
+    tab.click_at(button["x"], button["y"])
+    tab.wait_button("Already have")
+    assert len(_jobs(grab_port)) == 1
+
+    # a video with a file of its own: that file, with the page as Referer
+    tab.point_at("#video video")
+    button = tab.wait_button()
+    tab.click_at(button["x"], button["y"])
+    tab.wait_button("✓ Added")
+    jobs = _wait(lambda: _finished(grab_port, 2), 60, "Grab to download the video")
+    video = next(j for j in jobs if j["url"].endswith("/files/ep1.mp4"))
+    assert video["status"] == "done" and Path(video["files"][-1]).name == "ep1.mp4"
+    for c in (tab.cdp, sw):
+        c.close()
+
+
+def test_hotkey_and_the_switch_per_site(site, browser, grab_server):
+    dbg, sw_target = browser
+    grab_port, out = grab_server
+    sw = _connect(sw_target, grab_port)
+    command = sw.js("chrome.commands.getAll().then(cs => cs.find(c => c.name === 'download-hovered'))")
+    assert command and command["shortcut"] and "under the mouse" in command["description"]
+    assert sw.js("chrome.runtime.getManifest().commands['download-hovered'].suggested_key.default") == "Alt+Shift+D"
+    page_url = f"{site}/hover.html"
+    tab = Tab(dbg, page_url)
+    tab_id = _tab_id(sw, page_url)
+    tab.point_at("#linked img")
+    tab.wait_button()
+
+    # switch the button off for this site, in the popup
+    popup = Tab(dbg, f"chrome-extension://{EXT_ID}/popup.html?tab={tab_id}")
+    _wait(lambda: popup.cdp.js("document.querySelector('#hoverHost').textContent") == "127.0.0.1", 10, "the popup's switch")
+    assert popup.cdp.js("document.querySelector('#hoverOn').checked") is True
+    assert popup.cdp.js("document.querySelector('#redditRow').hidden") is True
+    popup.cdp.js("document.querySelector('#hoverOn').click()")
+    _wait(lambda: sw.js("chrome.storage.local.get('overlay').then(r => r.overlay && r.overlay.off)") == ["127.0.0.1"], 10, "the switch to be saved")
+    tab.point_at("#text p")
+    tab.point_at("#linked img")
+    time.sleep(1)
+    assert tab.button() is None
+
+    # the hotkey works all the same: whatever is under the mouse
+    tab.point_at("#bg")
+    time.sleep(0.3)
+    assert sw.js(f"grabCatcher.hoverDownload({tab_id})") == {"ok": True, "via": "grab"}
+    tab.wait_button("✓ Added")
+    (job,) = _wait(lambda: _finished(grab_port, 1), 60, "Grab to download the background picture")
+    assert job["status"] == "done" and Path(job["files"][-1]) == out / "127.0.0.1" / "bg.jpg"
+
+    # nothing under the mouse: a "?" and a short note
+    tab.point_at("#text p")
+    time.sleep(0.3)
+    r = sw.js(f"grabCatcher.hoverDownload({tab_id})")
+    assert r == {"ok": False, "error": "Point at a picture or video first"}
+    assert sw.js(f"chrome.action.getBadgeText({{tabId: {tab_id}}})") == "?"
+    tab.wait_button("Point at a picture or video first")
+    assert len(_jobs(grab_port)) == 1
+
+    # and back on
+    popup.cdp.js("document.querySelector('#hoverOn').click()")
+    _wait(lambda: sw.js("chrome.storage.local.get('overlay').then(r => r.overlay.off)") == [], 10, "the switch to be saved")
+    tab.point_at("#linked img")
+    tab.wait_button()
+    for c in (tab.cdp, popup.cdp, sw):
+        c.close()
+
+
+@pytest.fixture
+def reddit_port(media, tmp_path):
+    """A local stand-in for www.reddit.com. Over HTTPS, because browsers insist on it for that name."""
+    if not shutil.which("openssl"):
+        pytest.skip("openssl not installed")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=www.reddit.com",
+                    "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), type("Reddit", (_Site,), {"root": media}))
+    srv.daemon_threads = True
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    srv.socket = tls.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv.server_address[1]
+    srv.shutdown()
+
+
+def test_grab_buttons_on_reddit_posts(reddit_port, grab_server, tmp_path):
+    """New and old Reddit, stood in for by a local page: the browser sends www.reddit.com to this machine."""
+    grab_port, _ = grab_server
+    now = dt.datetime.now()   # a closed download window: links to reddit.com only wait in the list, nothing goes online
+    _set_prefs(grab_port, {"window_on": True, "window_start": f"{now + dt.timedelta(hours=2):%H:%M}",
+                           "window_end": f"{now + dt.timedelta(hours=3):%H:%M}"})
+    rules = f"--host-resolver-rules=MAP www.reddit.com 127.0.0.1:{reddit_port}"
+    with _running_browser(tmp_path, rules, "--ignore-certificate-errors") as (dbg, sw_target):
+        sw = _connect(sw_target, grab_port)
+        page_url = "https://www.reddit.com/reddit.html"
+        tab = Tab(dbg, page_url)
+        # one per post with something to download (not on text posts), including the one that arrived later
+        buttons = _wait(lambda: (lambda b: b if len(b) == 3 else None)(tab.buttons()), 15, "the buttons on the posts")
+        assert sorted(b["text"] for b in buttons) == ["grab", "⬇ Grab", "⬇ Grab"]
+        new = sorted((b for b in buttons if b["text"] == "⬇ Grab"), key=lambda b: b["top"])
+        post = tab.cdp.js("(() => { const r = document.querySelector('shreddit-post').getBoundingClientRect(); return [r.top, r.right]; })()")
+        assert post[0] <= new[0]["top"] < post[0] + 30 and new[0]["right"] <= post[1]          # on the post, near its corner
+
+        tab.on(new[0]["id"], "function() { this.click(); }")       # not a real click
+        time.sleep(1.5)
+        assert _jobs(grab_port) == []
+
+        def press(button, says):
+            tab.cdp.call("Page.bringToFront")
+            tab.click_at(button["x"], button["y"])
+            _wait(lambda: any(b["text"] == says for b in tab.buttons()), 10, f"a button to say {says!r}")
+
+        press(new[0], "✓ Added")
+        old = next(b for b in tab.buttons() if b["text"] == "grab")
+        press(old, "✓ added")
+        assert sorted(j["url"] for j in _jobs(grab_port)) == [
+            "https://www.reddit.com/r/pics/comments/aaa111/a_picture/", "https://www.reddit.com/r/pics/comments/ccc333/old_picture/"]
+        press(next(b for b in tab.buttons() if b["text"] == "✓ Added"), "Already have")
+        assert len(_jobs(grab_port)) == 2
+
+        # the popup can switch them off
+        tab_id = _tab_id(sw, page_url)
+        popup = Tab(dbg, f"chrome-extension://{EXT_ID}/popup.html?tab={tab_id}")
+        _wait(lambda: popup.cdp.js("!document.querySelector('#redditRow').hidden && document.querySelector('#redditOn').checked"), 10, "the toggle")
+        popup.cdp.js("document.querySelector('#redditOn').click()")
+        _wait(lambda: not [b for b in tab.buttons() if b["visible"] and b["text"] in ("grab", "⬇ Grab", "Already have")], 10,
+              "the buttons to go")
+        popup.cdp.js("document.querySelector('#redditOn').click()")
+        _wait(lambda: len([b for b in tab.buttons() if b["text"] in ("grab", "⬇ Grab")]) == 3, 10, "the buttons to come back")
+        for c in (tab.cdp, popup.cdp, sw):
+            c.close()
+
+
+def test_a_collection_opens_the_picker_instead_of_downloading(site, browser, grab_server):
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    sub = "https://www.reddit.com/r/pics/"
+    assert sw.js(f"grabCatcher.send({{url: '{sub}', page: '{sub}'}})") == {"ok": True, "via": "pick"}
+    # a tab with Grab's picker opens (the page takes the address apart straight away, so look for Grab's own page)
+    opened = _wait(lambda: next((t for t in _targets(dbg) if t["type"] == "page" and t["url"].startswith(f"http://127.0.0.1:{grab_port}/")), None),
+                   10, "Grab's page to open")
+    page = CDP(opened["webSocketDebuggerUrl"])
+    _wait(lambda: page.js("!!document.querySelector('#picker') && document.querySelector('#picker').open"), 15, "the picker")
+    assert page.js("document.querySelector('#pkTitle').textContent") != ""
+    assert page.js("location.hash") == "" and _jobs(grab_port) == []
+    time.sleep(0.5)
+    assert page.js("!document.querySelector('grab-button')")          # no hover button on Grab itself
+    for c in (page, sw):
         c.close()
 
 

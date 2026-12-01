@@ -130,6 +130,40 @@ const cfg = {"hlsUrl": "\\/files\\/hls\\/master.m3u8"};
 </script></body></html>""")
     (root / "embed_host.html").write_text("""<!doctype html><html><head><title>Hosted Video Article</title></head><body>
 <h1>Article</h1><iframe src="/embed_player.html"></iframe></body></html>""")
+    # things to point at, for the extension's hover button (a fixed layout, so everything is in view)
+    (root / "hover.html").write_text("""<!doctype html><html><head><title>Hover Page</title><style>
+body { margin: 0; padding: 16px; display: grid; grid-template-columns: repeat(3, 240px); gap: 16px; }
+.box { width: 240px; height: 170px; position: relative; }
+.box img, .box video { width: 240px; height: 170px; display: block; }
+.cover { position: absolute; inset: 0; }
+.tile { width: 240px; height: 170px; background: url('/files/pics/bg.jpg') center / cover; }
+</style></head><body>
+<div class="box" id="linked"><a href="/files/pics/wide.jpg"><img src="/files/pics/thumb.jpg" alt="Sunset"></a></div>
+<div class="box" id="covered"><img src="/files/pics/lazy.jpg" alt="Under a see-through layer"><div class="cover"></div></div>
+<div class="box" id="small"><img src="/files/pics/large.jpg" style="width:90px;height:60px" alt="Too small for a button"></div>
+<div class="box" id="video"><video src="/files/ep1.mp4" muted preload="metadata"></video></div>
+<div class="tile" id="bg"></div>
+<div class="box" id="text"><p>Just text.</p></div>
+</body></html>""")
+    # a stand-in for new and old Reddit's posts (the test browser maps www.reddit.com to this site)
+    (root / "reddit.html").write_text("""<!doctype html><html><head><title>r/pics</title><style>
+#feed { width: 600px; }
+shreddit-post { display: block; height: 90px; border: 1px solid #ccc; margin-bottom: 8px; }
+.thing { width: 600px; margin: 8px 0; } ul.flat-list { list-style: none; display: flex; gap: 10px; }
+</style></head><body>
+<div id="feed">
+  <article><shreddit-post permalink="/r/pics/comments/aaa111/a_picture/" post-type="image">A picture</shreddit-post></article>
+  <article><shreddit-post permalink="/r/pics/comments/bbb222/just_words/" post-type="text">Just words</shreddit-post></article>
+</div>
+<div class="thing link" data-permalink="/r/pics/comments/ccc333/old_picture/" data-domain="i.redd.it"><div class="entry">
+  <ul class="flat-list buttons"><li><a href="#">comments</a></li></ul></div></div>
+<div class="thing link" data-permalink="/r/pics/comments/ddd444/old_words/" data-domain="self.pics"><div class="entry">
+  <ul class="flat-list buttons"><li><a href="#">comments</a></li></ul></div></div>
+<script>
+// infinite scroll: another post arrives later
+setTimeout(() => document.querySelector("#feed").insertAdjacentHTML("beforeend",
+  '<article><shreddit-post permalink="/r/pics/comments/eee555/a_video/" post-type="video">A video</shreddit-post></article>'), 1200);
+</script></body></html>""")
     (root / "files_index.html").write_text("""<!doctype html><html><head><title>Release Bundle</title></head><body>
 <a href="/files/ep1.mp4">Episode One</a>
 <a href="/files/ep2.mp4">Episode Two</a>
@@ -195,6 +229,15 @@ class _Site(BaseHTTPRequestHandler):
     def _serve(self, head=False):
         path = self.path.split("?")[0]
         mode = "normal"
+        if path.startswith("/walled/"):  # looks like a picture, answers with a login page
+            body = b"<!doctype html><html><body>Please log in</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+            return
         if path == "/feed.xml":
             base = f"http://{self.headers.get('Host')}"
             eps = [e for e in (self.root / "feed.txt").read_text().split() if e]

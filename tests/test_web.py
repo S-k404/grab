@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -305,3 +308,198 @@ def test_extension_sends_a_cdn_video_with_no_extension_as_a_plain_file(gui, site
                            capture_output=True, text=True)
     assert float(probe.stdout) > 5                                                                 # and it plays
     assert not list((tmp / "dl").rglob("*.unknown_video")) and not list((tmp / "dl").rglob("*.part"))
+
+
+# ---- picking what to download ----
+
+EXT = "chrome-extension://hejmghgkkgadcieojoganellldeehhog"
+
+
+def hold_downloads(base, **prefs):
+    """Close the download window, so links to real sites only wait in the list: nothing goes online."""
+    now = dt.datetime.now()
+    post(base + "/api/prefs", {"prefs": {**prefs, "window_on": True, "window_start": f"{now + dt.timedelta(hours=2):%H:%M}",
+                                         "window_end": f"{now + dt.timedelta(hours=3):%H:%M}"}})
+
+
+def jobs_of(base):
+    return get(base + "/api/jobs")["jobs"]
+
+
+SUB = "https://www.reddit.com/r/pics/"
+
+
+def test_listing_and_picking_are_closed_to_other_websites(gui, site):
+    base, _, _ = gui
+    for path, body in (("/api/list", {"url": f"{site}/files_index.html"}),
+                       ("/api/add_picked", {"source": SUB, "title": "x", "items": [{"url": f"{site}/files/data.zip", "kind": "file"}]})):
+        for origin in ("https://evil.example", EXT):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                post(base + path, body, origin=origin)
+            assert e.value.code == 403
+    assert jobs_of(base) == []
+
+
+def test_list_shows_what_a_link_holds_and_downloads_nothing(gui, site):
+    base, _, tmp = gui
+    r = post(base + "/api/list", {"url": f"{site}/files_index.html", "count": 2})
+    assert r["kind"] == "list" and r["title"] == "Release Bundle" and r["next"] == 2 and r["listing"]
+    assert [i["url"].rsplit("/", 1)[-1] for i in r["items"]] == ["ep1.mp4", "ep2.mp4"]
+    more = post(base + "/api/list", {"url": f"{site}/files_index.html", "start": 2, "count": 2, "listing": r["listing"]})
+    assert [i["title"] for i in more["items"]] == ["Checksum Archive"] and more["next"] is None and more["listing"] == r["listing"]
+    bad = post(base + "/api/list", {"url": f"{site}/nothing-here"})
+    assert bad["kind"] == "error" and "404" in bad["error"] and bad["needs_login"] is False and "Tip" not in bad["tip"]
+    assert jobs_of(base) == [] and not (tmp / "dl").exists()
+
+
+def test_a_subreddit_waits_for_you_to_pick(gui):
+    base, _, _ = gui
+    hold_downloads(base)
+    r = post(base + "/api/add", {"urls": SUB})
+    assert r == {"added": 0, "pick": [SUB]} and jobs_of(base) == []
+    assert post(base + "/api/quick_add", {"urls": f"look {SUB}"}) == {"added": 0, "pick": [SUB]}
+    # a single post, a direct file preset and "Only items" don't need asking
+    single = "https://www.reddit.com/r/pics/comments/abc/a_title/"
+    assert post(base + "/api/add", {"urls": f"{SUB}\n{single}"}) == {"added": 1, "pick": [SUB]}
+    assert post(base + "/api/add", {"urls": "https://x.com/nasa", "options": {"items": "1-5"}}) == {"added": 1}
+    assert post(base + "/api/add", {"urls": "https://x.com/other", "options": {"mode": "direct"}}) == {"added": 1}
+    # "Download all instead"
+    assert post(base + "/api/add", {"urls": SUB, "pick": False}) == {"added": 1}
+    assert SUB in [j["url"] for j in jobs_of(base)]
+
+
+def test_picking_can_be_switched_off(gui):
+    base, _, _ = gui
+    hold_downloads(base, pick_first=False)
+    assert post(base + "/api/add", {"urls": SUB}) == {"added": 1}
+    assert post(base + "/api/quick_add", {"urls": "https://x.com/nasa"}) == {"added": 1}
+    assert post(base + "/api/ext/add", {"url": "https://x.com/other", "page": "https://x.com/other"}, origin=EXT)["added"] == 1
+    assert [j["status"] for j in jobs_of(base)] == ["queued"] * 3
+
+
+def test_bookmarklet_and_extension_open_the_picker(gui):
+    base, _, _ = gui
+    hold_downloads(base)
+    key = get(base + "/api/config")["send_key"]
+    quoted = urllib.parse.quote(SUB, safe="")
+    r = _no_redirect(f"{base}/add?key={key}&url={quoted}")
+    assert r.headers["Location"] == f"/#pick={quoted}&key={key}"
+    # without the key it still only pre-fills
+    assert _no_redirect(f"{base}/add?url={quoted}").headers["Location"] == f"/#add={quoted}"
+    r = post(base + "/api/ext/add", {"url": SUB, "page": SUB}, origin=EXT)
+    assert r == {"pick": True, "added": 0, "ids": [], "open": f"/#pick={quoted}&key={key}"}
+    assert jobs_of(base) == []
+    # auto-download never asks
+    assert post(base + "/api/ext/add", {"url": SUB, "page": SUB, "auto": True}, origin=EXT)["added"] == 1
+
+
+def test_hover_and_reddit_buttons_do_not_fetch_twice(gui):
+    base, _, _ = gui
+    hold_downloads(base)
+    permalink = "https://www.reddit.com/r/pics/comments/abc/a_title/"
+    body = {"url": permalink, "page": permalink, "once": True}
+    assert post(base + "/api/ext/add", body, origin=EXT)["added"] == 1
+    assert post(base + "/api/ext/add", body, origin=EXT) == {"added": 0, "ids": [], "duplicate": True}
+    # a picture is compared after its link is cleaned up (preview.redd.it -> i.redd.it)
+    picture = {"url": "https://preview.redd.it/abc123.jpg?width=640&s=x", "page": permalink, "direct": True, "once": True}
+    assert post(base + "/api/ext/add", picture, origin=EXT)["added"] == 1
+    assert post(base + "/api/ext/add", {**picture, "url": "https://i.redd.it/abc123.jpg"}, origin=EXT)["duplicate"]
+
+
+def test_picked_items_are_one_group_files_as_they_are_and_posts_through_the_normal_pipeline(gui, site):
+    base, _, tmp = gui
+    hold_downloads(base)
+    post_link = "https://www.reddit.com/r/pics/comments/abc/a_title/"
+    items = [
+        {"url": f"{site}/files/pics/a/image.jpg", "page": post_link, "kind": "image"},
+        {"url": f"{site}/files/pics/b/image.jpg", "page": post_link, "kind": "image"},
+        {"url": f"{site}/files/ep1.mp4", "page": f"{site}/files/ep1.mp4", "kind": "video"},   # a plain file
+        {"url": post_link, "page": post_link, "kind": "video"},                                 # Reddit video: its post
+        {"url": "https://www.redgifs.com/watch/x", "page": post_link, "kind": "post"},
+        {"url": "file:///etc/passwd", "kind": "image"}, {"url": "javascript:alert(1)", "kind": "image"}, "nonsense",
+    ]
+    options = {"mode": "audio", "audio_format": "mp3", "items": "1-2", "out_dir": str(tmp / "dl")}
+    r = post(base + "/api/add_picked", {"source": SUB, "title": "r/pics", "items": items, "options": options})
+    assert r["added"] == 5
+    jobs = jobs_of(base)
+    (group,) = [j for j in jobs if not j["parent"]]
+    assert group["title"] == "5 picked from r/pics" and group["children"] == 5 and group["url"] == SUB
+    kids = {j["url"]: j["mode"] for j in jobs if j["parent"] == group["id"]}
+    assert kids == {f"{site}/files/pics/a/image.jpg": "direct", f"{site}/files/pics/b/image.jpg": "direct",
+                    f"{site}/files/ep1.mp4": "direct", post_link: "audio", "https://www.redgifs.com/watch/x": "audio"}
+    deadline = time.time() + 10
+    while not (history := json.loads((tmp / "state" / "history.json").read_text() if (tmp / "state" / "history.json").exists() else '{"jobs": []}'))["jobs"]:
+        assert time.time() < deadline
+        time.sleep(0.2)
+    opts = {j["url"]: j["opts"] for j in history["jobs"] if j["parent"]}
+    picture, linked = opts[f"{site}/files/pics/b/image.jpg"], opts[post_link]
+    assert (picture["referer"], picture["aria2"], picture["filename"], picture["items"]) == (SUB, False, "image (2).jpg", "")
+    assert picture["subfolder"] == linked["subfolder"] == "r-pics"
+    assert (linked["referer"], linked["filename"], linked["items"]) == ("", "", "")
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(base + "/api/add_picked", {"source": SUB, "title": "x", "items": []})
+    assert e.value.code == 400
+
+
+def test_picked_files_are_saved_under_their_own_names(gui, site):
+    base, _, tmp = gui
+    items = [{"url": f"{site}/files/pics/{n}", "page": f"{site}/gallery.html", "kind": "image"}
+             for n in ("a/image.jpg", "b/image.jpg", "noext?format=png")]
+    assert post(base + "/api/add_picked", {"source": f"{site}/gallery.html", "title": "Holiday Photos", "items": items,
+                                           "options": {"out_dir": str(tmp / "dl")}})["added"] == 3
+    jobs = wait_jobs(base)
+    assert all(j["status"] == "done" for j in jobs), [(j["url"], j["error"]) for j in jobs]
+    assert {f.name for f in (tmp / "dl" / "127.0.0.1" / "Holiday Photos").iterdir()} == {"image.jpg", "image (2).jpg", "noext.png"}
+
+
+def test_everything_on_page_sends_web_pages_through_the_normal_pipeline(gui, site):
+    base, _, _ = gui
+    hold_downloads(base)
+    body = {"page": f"{site}/gallery.html", "title": "Holiday Photos", "items": [
+        {"url": f"{site}/files/pics/big.png", "kind": "image"}, {"url": f"{site}/player.html", "kind": "page"}]}
+    assert post(base + "/api/ext/add_many", body, origin=EXT)["added"] == 2
+    jobs = jobs_of(base)
+    assert [j["title"] for j in jobs if not j["parent"]] == ["2 files from Holiday Photos"]
+    assert {j["url"].rsplit("/", 1)[-1]: j["mode"] for j in jobs if j["parent"]} == {"big.png": "direct", "player.html": "auto"}
+
+
+def test_pickthumb_fetches_only_what_a_listing_returned(site):
+    from grab import web
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # the picture only answers with the listed page as Referer, like Pixiv's
+        listing = web._remember_listing("", {"source": f"{site}/player.html", "items": [
+            {"id": "1", "thumb": f"{site}/protected/pics/big.png"}, {"id": "2", "thumb": f"{site}/page.html"},
+            {"id": "3", "thumb": "file:///etc/passwd"}]})
+        with urllib.request.urlopen(f"{base}/api/pickthumb?l={listing}&i=1") as r:
+            assert r.headers["Content-Type"] == "image/png" and r.headers["X-Content-Type-Options"] == "nosniff"
+            assert r.read().startswith(b"\x89PNG")
+
+        def refused(query, headers=None):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(urllib.request.Request(f"{base}/api/pickthumb?{query}", headers=headers or {}))
+            return e.value.code
+        assert refused(f"l={listing}&i=2") == 404                              # not a picture
+        assert refused(f"l={listing}&i=3") == 404                              # not a web address
+        assert refused(f"l={listing}&i=9") == refused("l=made-up&i=1") == 404
+        assert refused(f"url={urllib.parse.quote(site + '/files/pics/big.png')}") == 404   # not an open proxy
+        assert refused(f"l={listing}&i=1", {"Host": "evil.example"}) == 403
+        for n in range(6):                                                     # only the last five listings are kept
+            web._remember_listing("", {"source": f"{site}/{n}", "items": []})
+        assert refused(f"l={listing}&i=1") == 404
+    finally:
+        srv.shutdown()
+
+
+def test_a_web_page_posing_as_a_picture_fails_instead_of_being_saved(gui, site):
+    base, _, tmp = gui
+    post(base + "/api/add_picked", {"source": f"{site}/gallery.html", "title": "Walled", "options": {"out_dir": str(tmp / "dl")},
+                                    "items": [{"url": f"{site}/walled/photo.jpg", "page": f"{site}/gallery.html", "kind": "image"}]})
+    post(base + "/api/ext/add", {"url": f"{site}/walled/hovered.jpg", "page": f"{site}/gallery.html", "direct": True,
+                                 "once": True, "kind": "image"}, origin=EXT)
+    jobs = [j for j in wait_jobs(base) if not j["children"]]
+    assert [j["status"] for j in jobs] == ["error", "error"], [(j["url"], j["files"]) for j in jobs]
+    assert all("HTML page instead of media" in j["error"] for j in jobs)
+    assert not [f for f in (tmp / "dl").rglob("*") if f.is_file()]

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import re
 import shutil
 import signal
 import sys
@@ -52,6 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-smart", action="store_true", help="don't switch download strategy automatically on errors")
     p.add_argument("--no-expand", action="store_true", help="download playlists inside one job instead of fanning out")
     p.add_argument("-i", "--items", default="", help="only these playlist/gallery items, e.g. 1-20 or 1,5,10-")
+    p.add_argument("--list", action="store_true", help="show what the link holds, numbered, without downloading (then pick with -i)")
     p.add_argument("--aria2-streams", action="store_true", help="also use aria2c for plain-HTTP video streams (no live %%)")
     p.add_argument("--limit-rate", default="", help="per-download speed cap, e.g. 5M")
     p.add_argument("--total-limit", default="", help="speed cap for all downloads together, e.g. 5M")
@@ -104,6 +107,48 @@ def options_from_args(args) -> Options:
         aria2_streams=args.aria2_streams, smart=not args.no_smart, folders="none" if args.flat else "site",
         clip=args.clip, compat=not args.original, sponsorblock=not args.no_sponsorblock, sub_langs=args.sub_langs,
     )
+
+
+def show_list(urls: list[str], opts: Options) -> int:
+    """grab --list: what each link holds, numbered the way -i counts, without downloading anything."""
+    from .core import _clean_err, _pick, _tip
+    from .listing import list_items
+    bounds = [int(n) for n in re.findall(r"\d+", opts.items)]
+    # the first 100, or as far as -i asks ("-i 101-200" shows that page; "-i 50-" the 100 from there on)
+    want = (max(bounds) + (99 if opts.items.rstrip().endswith("-") else 0)) if bounds else 100
+    status = 0
+    for url in urls:
+        try:
+            r = list_items(url, dataclasses.replace(opts, items=""), 0, want)
+            wanted = set(_pick(range(1, max((i["n"] or 0 for i in r["items"]), default=0) + 1), opts.items)) if opts.items else None
+        except Exception as e:  # noqa: BLE001
+            msg = _clean_err(e)
+            print(f"grab: {url}: {msg}{_tip(msg)}")
+            status = 1
+            continue
+        count = len(r["items"])
+        print(f"{r['title']}  ·  {r['site']}  ·  {count} item{'s' if count != 1 else ''}" + (", and more" if r["next"] is not None else ""))
+        links = False
+        for it in r["items"]:
+            if wanted is not None and it["n"] not in wanted:
+                continue
+            size = (human_bytes(it["size"]) if it["size"] else f"{it['w']}x{it['h']}" if it["w"] and it["h"]
+                    else human_eta(it["duration"]) if it["duration"] else "")
+            print(f"{it['n'] or '-':>5}  {it['kind']:<5}  {size:>10}  {it['title'] or it['url']}")
+            if it["n"] is None:  # a link to another site: --items can't single it out
+                links = True
+                print(f"{'':>26}{it['url']}")
+        if r["kind"] == "single":
+            print(f'One item:  grab "{url}"  downloads it.')
+        elif r["items"]:
+            print(f'Download some of them:  grab -i 3,7 "{url}"')
+        if r["nested"]:
+            print("This link has several tabs and -i counts inside each one: use a tab's own link (…/videos) to pick by number.")
+        if links:
+            print("Lines marked - are links to other sites: give grab that link to download one.")
+        if r["next"] is not None:
+            print(f'More:  grab --list -i {want + 1}-{want + 100} "{url}"')
+    return status
 
 
 class Display:
@@ -227,6 +272,9 @@ def main(argv=None):
         build_parser().print_usage()
         print("grab: give at least one URL or -f urls.txt   (or run `grab --gui`)")
         return 2
+
+    if args.list:
+        return show_list(urls, options_from_args(args))
 
     tools = tool_status()
     missing = [k for k in ("aria2c", "ffmpeg", "gallery-dl") if not tools[k]]

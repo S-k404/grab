@@ -1,17 +1,11 @@
 // "Everything on this page": every picture and video file a page shows or links to.
-// scanPage() runs inside the page itself (chrome.scripting copies its source there), so it must not use
-// anything from outside its own body. pickItems() is the popup's filter; both run under Node for the tests.
+// scanPage() runs inside the page itself (chrome.scripting copies its source there), so the only thing it uses
+// from outside its own body is globalThis.grabMedia: media.js is injected into the page just before it.
+// pickItems() is the popup's filter; it runs under Node for the tests.
 
 export function scanPage() {
-  const IMG = /\.(jpe?g|png|gif|webp|avif|bmp|tiff?|heic)(\?|#|$)/i;
-  const VID = /\.(mp4|m4v|webm|mov|mkv|ogv)(\?|#|$)/i;
+  const { VID, abs, isPicture, largest, image, videoUrls, backgrounds } = globalThis.grabMedia;
   const found = new Map();
-  const abs = (u) => {
-    try {
-      const x = new URL(String(u).trim(), document.baseURI);
-      return /^https?:$/.test(x.protocol) && !/\.svg(\?|#|$)/i.test(x.pathname) ? x.href : null;  // SVGs are icons and logos
-    } catch { return null; }
-  };
   const add = (raw, kind, w, h, name) => {
     const url = raw && abs(raw);
     if (!url) return;
@@ -22,16 +16,6 @@ export function scanPage() {
       return;
     }
     found.set(url, { url, kind, w: w || 0, h: h || 0, name: String(name || "").replace(/\s+/g, " ").trim().slice(0, 100) });
-  };
-  // the biggest picture a srcset offers ("a.jpg 320w, b.jpg 1280w"), and its width when it says
-  const largest = (srcset) => {
-    let best = null;
-    for (const part of String(srcset || "").split(/,\s+/)) {
-      const [u, d = "1x"] = part.trim().split(/\s+/);
-      const n = parseFloat(d) || 1;
-      if (u && (!best || n > best.n)) best = { u, n, w: d.endsWith("w") ? n : 0 };
-    }
-    return best;
   };
 
   const roots = [document];
@@ -47,32 +31,15 @@ export function scanPage() {
   const qAll = (sel) => roots.flatMap((r) => [...r.querySelectorAll(sel)]);
 
   for (const img of qAll("img")) {
-    const name = img.alt || img.title;
-    const link = img.closest("a[href]");
-    if (link && IMG.test(link.href)) {  // a thumbnail linking to the full-size picture: take the full one
-      add(link.href, "image", 0, 0, name);
-      continue;
-    }
-    const big = largest(img.getAttribute("srcset")) || largest(img.getAttribute("data-srcset"));
-    const lazy = img.getAttribute("data-src") || img.getAttribute("data-original") || img.getAttribute("data-lazy-src");
-    const nw = img.naturalWidth, nh = img.naturalHeight;
-    if (big && big.w) add(big.u, "image", big.w, nw ? Math.round(big.w * nh / nw) : 0, name);
-    else if (big) add(big.u, "image", nw * big.n, nh * big.n, name);
-    else if (lazy && (!img.currentSrc || img.currentSrc.startsWith("data:") || nw < 50)) add(lazy, "image", 0, 0, name);
-    else add(img.currentSrc || img.src, "image", nw, nh, name);
+    const i = image(img);
+    add(i.url, "image", i.w, i.h, i.name);
   }
   for (const s of qAll("picture source[srcset]")) {
     const big = largest(s.getAttribute("srcset"));
     if (big) add(big.u, "image", big.w, 0);
   }
   for (const v of qAll("video")) {
-    const urls = [
-      v.currentSrc, v.getAttribute("src"), v.getAttribute("data-src"), v.getAttribute("data-hls"),
-      v.getAttribute("data-hls-url"), v.getAttribute("data-mp4"), v.getAttribute("data-video"),
-      v.getAttribute("data-stream"), v.getAttribute("data-fallback-url"),
-      ...[...v.querySelectorAll("source")].map((s) => s.getAttribute("src") || s.getAttribute("data-src")),
-    ];
-    for (const u of urls) if (u && !u.startsWith("blob:")) add(u, "video", v.videoWidth, v.videoHeight);
+    for (const u of videoUrls(v)) if (u && !u.startsWith("blob:")) add(u, "video", v.videoWidth, v.videoHeight);
   }
   for (const a of qAll("audio")) {
     const urls = [a.currentSrc, a.getAttribute("src"), a.getAttribute("data-src"),
@@ -81,7 +48,7 @@ export function scanPage() {
   }
   for (const a of qAll("a[href]")) {
     if (VID.test(a.href)) add(a.href, "video", 0, 0, a.textContent || a.title);
-    else if (IMG.test(a.href)) add(a.href, "image", 0, 0, a.textContent || a.title);
+    else if (isPicture(a.href)) add(a.href, "image", 0, 0, a.textContent || a.title);
   }
   for (const m of document.querySelectorAll('meta[property^="og:image"], meta[property^="og:video"], meta[name="twitter:image"]')) {
     const prop = m.getAttribute("property") || "";
@@ -89,8 +56,7 @@ export function scanPage() {
   }
   // pictures set as CSS backgrounds (galleries and hero images often are)
   for (const el of allEls) {
-    const bg = getComputedStyle(el).backgroundImage;
-    if (bg && bg !== "none") for (const m of bg.matchAll(/url\(["']?([^"')]+)["']?\)/g)) add(m[1], "image", el.clientWidth, el.clientHeight);
+    for (const u of backgrounds(el)) add(u, "image", el.clientWidth, el.clientHeight);
   }
   return [...found.values()];
 }

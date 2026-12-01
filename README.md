@@ -111,9 +111,9 @@ This builds **Grab.app**, a native window with a Dock icon, and copies it to `~/
 **Adding downloads**
 - **Presets:** one click picks the format: Best video, 1080p, 720p, MP3 or M4A audio, Images, or Direct file. Everything else is under *More options*.
 - **Copied links:** when you switch to Grab after copying a link, a banner offers to download it.
-- **Paste and download:** ⇧⌘V downloads whatever links are on your clipboard.
+- **Paste and download:** ⇧⌘V downloads whatever links are on your clipboard. A subreddit, profile, channel or playlist opens the picker first (see [Pick what to download](#pick-what-to-download)).
 - **Open the download folder:** ⌘O.
-- **Send to Grab:** drag the button from Settings (⌘,) to your browser's bookmarks bar. Clicking it on any page downloads that page straight away. The button carries Grab's private key; links without it (e.g. made by some website) only show a banner for you to confirm. If you added the button before this change, re-add it to get instant downloads.
+- **Send to Grab:** drag the button from Settings (⌘,) to your browser's bookmarks bar. Clicking it on any page downloads that page straight away; on a profile, subreddit, channel or playlist it opens the picker. The button carries Grab's private key; links without it (e.g. made by some website) only show a banner for you to confirm. If you added the button before this change, re-add it to get instant downloads.
 
 **Managing downloads**
 - **Rich list:** each download shows a thumbnail, duration, uploader and size. Playlists are grouped, with each video's progress underneath.
@@ -144,6 +144,19 @@ It opens `http://127.0.0.1:8765` in your browser. The server only listens on you
 
 Paste links (one per line, or drop a `.txt` file) and press **Download** (⌘↵ on Mac, Ctrl+Enter on Windows). Each job shows live progress, speed and ETA, plus Cancel, Retry and Show in Folder buttons.
 
+## Pick what to download
+
+In the Mac app and the browser GUI, a link that leads to many things doesn't download them all. A subreddit, profile, channel, playlist or gallery opens a thumbnail grid, and **only what you tick is downloaded**. Nothing starts ticked, and nothing is downloaded while you look.
+
+- **Where it opens:** the paste box, ⌘↵, ⇧⌘V, the copied-link banner, the menu bar's *Paste Link and Download*, the *Send to Grab* button, the extension's *Download this page* and right-click, and **Pick items…** in Analyze.
+- **Choosing:** click to tick, Shift-click for a range, ⌘A (Ctrl+A) for everything shown. Arrow keys move, Space ticks, Return downloads, Esc closes. Links you pasted go back into the box if you close it.
+- **Filters:** All, Photos or Videos, a minimum size (items of unknown size always show), and a title filter. Ticked items stay ticked when a filter hides them, and the footer says how many.
+- **Long lists:** the first 60 are shown; **Load more** gets the next 60.
+- **Download N selected** saves them as one group, *"N picked from <source>"*, in `<Site>/<source>/`. Pictures and plain files are saved as they are, under their own names. Posts and videos that live on a web page go through the normal download, in the format you chose, so Reddit video keeps its sound and a gallery post comes whole.
+- **Other choices:** *Download all instead*, or *Watch for new posts instead*. If the site wants a login, the grid shows the same *Use Chrome / Use Safari…* buttons and tries again.
+- **Not asked:** a single video or post, anything with *Only items* filled in, the *Direct file* preset, the command line and the watch list download as before.
+- **Prefer everything, every time?** Turn off *Settings → General → When I paste a profile, subreddit, channel or playlist, let me pick what to download*.
+
 ## CLI
 
 ```bash
@@ -153,6 +166,8 @@ grab -a URL                           # audio only (m4a; --audio-format mp3)
 grab -q 1080 --subs URL               # cap at 1080p, embed subtitles
 grab --clip 1:20-2:45 URL             # just that part
 grab --original URL                   # keep AV1/VP9 (smaller), skip the compatibility conversion
+grab --list URL                       # what a profile or playlist holds, numbered; downloads nothing
+grab -i 3,7 URL                       # then get just those
 grab -i 1-20 https://youtube.com/@channel/videos   # first 20 videos of a channel
 grab -c chrome https://x.com/user/media            # use your logged-in Chrome cookies
 grab -m images https://reddit.com/r/wallpapers/top # force gallery-dl
@@ -183,6 +198,7 @@ Every option:
 | `--limit-rate`, `--total-limit`, `--window HH:MM-HH:MM` | a cap per download, a cap for all together, and a time window (see Schedule and speed limits) |
 | `--no-archive`, `--no-smart`, `--no-expand` | re-download things you already have, switch off the auto-fix, keep playlists inside one job |
 | `-i, --items 1-20` | only these playlist or gallery items |
+| `--list` | show what the link holds, with the numbers `-i` takes, kind, size and title, without downloading. The first 100; `-i 101-200` shows that part. `-m images` lists as the Images mode would |
 | `--gui`, `--doctor`, `--update`, `--nightly`, `--version` | open the browser GUI, check the install, update the engines (nightly builds), print the version |
 
 Files go to `~/Downloads/grab/<Site>/…` (change it with `-o`). Things you've already downloaded are skipped, tracked in `.grab-archive.txt` and `.grab-gallery.sqlite3`; `--no-archive` turns that off. Interrupted direct downloads resume.
@@ -211,7 +227,7 @@ Encrypted streams (DRM) are recognised and refused with a clear message: Grab do
 
 ## Whole profiles and the watch list
 
-**Download a whole profile, subreddit or channel.** Paste the link like any other. For Instagram, Reddit users and subreddits, X, Bluesky, Tumblr, Pinterest, Flickr and similar sites, Grab uses gallery-dl, which gets every post's photos and videos. YouTube and TikTok channels go through yt-dlp, which splits them into parallel downloads.
+**Download a whole profile, subreddit or channel.** Paste the link like any other, then choose *Download all instead* in the picker (the command line downloads everything without asking). For Instagram, Reddit users and subreddits, X, Bluesky, Tumblr, Pinterest, Flickr and similar sites, Grab uses gallery-dl, which gets every post's photos and videos. YouTube and TikTok channels go through yt-dlp, which splits them into parallel downloads.
 - **Photos or videos only:** set *More options → From profiles & galleries, get…*.
 - **Only the latest posts:** use *Only items*, e.g. `1-50`.
 
@@ -254,7 +270,10 @@ Use this for sites with no download button and that yt-dlp doesn't know. It does
 2. Click **Load unpacked** and choose the extension folder. In Grab: Settings → **Show extension folder** (`~/Library/Application Support/Grab/browser-extension`), then drag it onto the dialog. Or use `browser-extension/` in this project.
 3. Pin **Grab Stream Catcher** to the toolbar.
 
+**After updating Grab, reload the extension:** on `chrome://extensions`, press ↻ on Grab Stream Catcher, then reload the pages you have open. (`./build_app.sh --update-runtime` refreshes the copy in Application Support.)
+
 **Use it** (with Grab running, clicking Download starts straight away; if Grab is closed, it opens and starts too):
+- **On the page itself:** a [Grab button on pictures and videos](#grab-button-and-altshiftd), and [on Reddit posts](#reddit-buttons).
 - **Popup:** play the video, then click the icon. You get "Download this page" plus the list of found streams, with resolution and length. If Grab knows the site (YouTube, Reddit, X…), the popup says so, and downloading the page is the better choice there.
 - **Right-click:** on any video, link, image or page, choose **Download … with Grab**.
 - **A video that plays but isn't listed?** The popup lists what a page plays: HLS/DASH playlists and video files, including signed CDN links that have no file extension and files named like `part1.mp4`. It keeps a short note of everything else that looked like media and was left out. Click **Not seeing your video? Show everything else the page loaded** to see each one with the reason (for example *under 400 KB: usually a preview*), and Copy or Download it yourself. Pieces of a stream (hundreds of `.ts` or `.m4s` bits) are only counted, because none works alone: use the stream in the list, or *Download this page*. Grab names an extension-less download after the page and gives it the right ending (`.mp4`, `.webm`, `.mp3`…) by looking inside the file.
@@ -263,7 +282,7 @@ Use this for sites with no download button and that yt-dlp doesn't know. It does
 
 **Everything on page:** the button next to *Download this page* lists every picture and video on the page as thumbnails, for any site.
 - **What it finds:** pictures (the biggest version a page offers, and the full-size picture when a thumbnail links to one), pictures that only load when you scroll, CSS backgrounds, videos, and links to picture or video files, in every frame of the page.
-- **Filters:** All, Pictures or Videos, and a minimum size (200 px by default, so icons and avatars stay out). Everything starts ticked; click a tile to untick it, or use *Select all* and *None*.
+- **Filters:** All, Pictures or Videos, and a minimum size (200 px by default, so icons and avatars stay out). Nothing starts ticked; click the tiles you want, or use *Select all* and *None*.
 - **Download N** sends them to Grab as one group in the list, *"N files from <page title>"*. They're saved in `<site>/<page title>/` under their own names. Two files with the same name become `image.jpg` and `image (2).jpg`, and links with no extension (X's pictures) get one.
 
 **Auto-download:** turn on *Auto-download videos on <site>* in the popup (or *On every site*), and every video that site plays goes to Grab by itself. Nothing to click.
@@ -281,6 +300,21 @@ Use this for sites with no download button and that yt-dlp doesn't know. It does
 - **DRM-protected streams** (Netflix, Prime, Disney+…) are shown greyed out, because they can't be downloaded.
 
 **Security:** Grab only accepts downloads from this extension's fixed ID. Browsers stamp that ID on its requests and web pages can't fake it, so websites can't add downloads.
+
+### Grab button and Alt+Shift+D
+
+Point at any picture or video that is at least 200 px across, on any site, and a **Grab** button appears at its top-right corner. One click downloads just that.
+
+- **Pictures** arrive full size (the file a thumbnail links to, or the biggest the page offers), under their own name.
+- **Videos** with a file of their own are fetched from it, with the page as Referer. Videos fed in pieces (Reddit, X, Instagram, YouTube) send the post or video link, so Grab gets the best quality with sound. Failing that, the best stream the extension saw, then the page. On a feed where the post can't be told apart it asks you to open the post, rather than download the whole feed.
+- **The button says** *✓ Added*, *Already have*, or *!* with the reason.
+- **Alt+Shift+D** (Option+Shift+D on a Mac) downloads the picture or video under the mouse, smaller ones too. With nothing there, the toolbar icon shows **?**. Change the keys at `chrome://extensions/shortcuts`, and look there if they do nothing after an update.
+- **Switch it off per site:** untick *Show Grab button on pictures and videos on <site>* in the popup. The hotkey still works.
+- Only a real click or key press counts: a page's own scripts can't press the button.
+
+### Reddit buttons
+
+On Reddit, new and old, every post with something to download gets its own **Grab** button (old Reddit: a *grab* link under the title). It sends the post's link, so a video arrives with its sound and a gallery post with every picture. Text posts get none, and posts that load as you scroll get theirs too. Turn them off with *Grab buttons on Reddit posts* in the popup while on Reddit.
 
 ## Schedule and speed limits
 
@@ -383,6 +417,7 @@ Whatever worked is remembered per site and used first next time. If it stops wor
 * DRM-protected streams (Netflix, Prime Video, Disney+, Spotify and the like) are not supported: Grab recognises them and says so, but does not try to decrypt them.
 * Instagram and X show profiles only to logged-in users, and Reddit may block logged-out access from some networks; see "Needs you logged in".
 * Helium's logins cannot be read; Zen's can. Safari needs Full Disk Access.
+* A picked file is fetched directly. A site that only hands files to the session that listed them (Gofile; possibly Bunkr) can refuse that and the item fails; use *Download all instead* there.
 * The headless-browser step needs a Chromium-family browser installed in the usual place (an app in `/Applications` on macOS).
 
 ## License

@@ -533,13 +533,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         menu.addItem(withTitle: "Quit Grab", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }
 
-    func post(_ path: String, _ body: [String: Any] = [:]) {
+    func post(_ path: String, _ body: [String: Any] = [:], then: (([String: Any]) -> Void)? = nil) {
         guard let base = serverURL, let url = URL(string: path, relativeTo: base) else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in DispatchQueue.main.async { self?.poll() } }.resume()
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            let reply = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            DispatchQueue.main.async { self?.poll(); then?(reply) }
+        }.resume()
     }
 
     @objc func menuPauseAll() { post("api/pause") }
@@ -551,7 +554,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             return
         }
         lastPasteboardChange = NSPasteboard.general.changeCount
-        post("api/quick_add", ["urls": text])  // straight to the engine: works even while the window is closed
+        // straight to the engine: works even while the window is closed
+        post("api/quick_add", ["urls": text]) { [weak self] reply in
+            // a profile, subreddit, playlist...: nothing was added yet, you pick in the window
+            guard let self, let pick = reply["pick"] as? [String], !pick.isEmpty,
+                  let data = try? JSONSerialization.data(withJSONObject: pick),
+                  let list = String(data: data, encoding: .utf8) else { return }
+            self.showWindow()
+            self.runJS("window.grabPick(\(list))")
+        }
     }
     @objc func menuResumeAll() { post("api/resume") }
 

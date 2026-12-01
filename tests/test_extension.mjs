@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import { pickItems, mergeScans } from "../browser-extension/scan.js";
 import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, totalSize, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey }
   from "../browser-extension/detect.js";
+import "../browser-extension/media.js";  // globalThis.grabMedia (a classic script: only its pure helpers run here)
+const { redditUrl, buttonOn, postFromLinks, siteOf: mediaSiteOf } = globalThis.grabMedia;
 
 const H = (o) => Object.entries(o).map(([name, value]) => ({ name, value: String(value) }));
 const req = (url, headers = {}, type = "xmlhttprequest", statusCode = 200) => ({ url, type, statusCode, responseHeaders: H(headers) });
@@ -212,4 +214,43 @@ test("explain: why something that looks like media was left out", () => {
   assert.equal(explain(req("https://cdn.site.com/watch.mp4", { "Content-Type": "text/html" }, "media")), null);
   assert.equal(explain(req("https://cdn.site.com/logo.png", { "Content-Type": "image/png", "Content-Length": 9e4 }, "xmlhttprequest")), null);
   assert.equal(explain(req("https://cdn.site.com/api/v1", { "Content-Type": "application/json" }, "xmlhttprequest")), null);
+});
+
+test("a Reddit button sends the post's own full address, and nothing else", () => {
+  assert.equal(redditUrl("/r/pics/comments/abc123/a_title/"), "https://www.reddit.com/r/pics/comments/abc123/a_title/");
+  assert.equal(redditUrl("/user/some-one/comments/abc123/a_t%C3%AFtle/"), "https://www.reddit.com/user/some-one/comments/abc123/a_t%C3%AFtle/");
+  assert.equal(redditUrl("/r/pics/comments/abc123"), "https://www.reddit.com/r/pics/comments/abc123");
+  for (const bad of ["", null, "/r/pics/", "/settings", "//evil.example/r/x/comments/1/", "https://evil.example/r/x/comments/1/",
+                     "/r/pics/comments/abc/t/?next=https://evil.example", "/r/../comments/abc/"]) {
+    assert.equal(redditUrl(bad), "", String(bad));
+  }
+});
+
+test("a video fed in pieces goes to the post it is in (X, Instagram)", () => {
+  assert.equal(postFromLinks("x.com", ["https://x.com/nasa", "https://x.com/nasa/status/1234567890/photo/1", "https://x.com/other/status/9"]),
+               "https://x.com/nasa/status/1234567890");
+  assert.equal(postFromLinks("instagram.com", ["https://www.instagram.com/someone/", "https://www.instagram.com/reel/Cabc-123/?igsh=1"]),
+               "https://www.instagram.com/reel/Cabc-123");
+  assert.equal(postFromLinks("instagram.com", ["https://www.instagram.com/someone/p/Cabc_1/"]), "https://www.instagram.com/someone/p/Cabc_1");
+  assert.equal(postFromLinks("x.com", ["https://evil.example/a/status/1", "not a link"]), "");  // only the site's own links
+  assert.equal(postFromLinks("example.com", ["https://example.com/a/status/1"]), "");
+});
+
+test("the hover button has a switch per site", () => {
+  assert.equal(buttonOn("https://www.example.com/page"), true);                                   // on everywhere to start with
+  assert.equal(buttonOn("https://www.example.com/page", { all: true, off: ["example.com"] }), false);
+  assert.equal(buttonOn("https://sub.example.com/", { off: ["example.com"] }), false);            // a site covers its subdomains
+  assert.equal(buttonOn("https://notexample.com/", { off: ["example.com"] }), true);
+  assert.equal(buttonOn("https://other.org/", { off: ["example.com"] }), true);
+  assert.equal(buttonOn("https://other.org/", { all: false }), false);
+  assert.equal(mediaSiteOf("https://old.reddit.com/r/x"), siteOf("https://old.reddit.com/r/x"));  // the same idea of "site"
+});
+
+test("a link to a picture file is told apart from a wiki's page about one", () => {
+  const { isPicture } = globalThis.grabMedia;
+  assert.ok(isPicture("https://cdn.example.com/full/photo.jpg?x=1"));
+  assert.ok(isPicture("https://upload.wikimedia.org/wikipedia/commons/a/ab/Name.jpg"));
+  assert.ok(!isPicture("https://en.wikipedia.org/wiki/File:Name.jpg"));
+  assert.ok(!isPicture("https://de.wikipedia.org/wiki/Datei:Name.png"));
+  assert.ok(!isPicture("https://example.com/photo"));
 });

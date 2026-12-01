@@ -1062,9 +1062,10 @@ def _hint_name(o: "Options", url: str) -> str | None:
     return f"{title.replace('%', '%%')} [{hashlib.sha1(url.encode()).hexdigest()[:6]}]{_clip_suffix(o)}.%(ext)s"
 
 
-def batch_names(items: list[tuple[str, str]]) -> dict[str, str]:
-    """File names for links downloaded together ([(url, "image"|"video")]): the link's own name, with an
-    extension when it has none (X: ...?format=jpg), and "name (2).jpg" when two would clash."""
+def batch_names(items: list[tuple[str, str]], hints: dict[str, str] | None = None) -> dict[str, str]:
+    """File names for links downloaded together ([(url, "image"|"video"|"audio"|"file")]): the link's own name,
+    with an extension when it has none (X: ...?format=jpg), and "name (2).jpg" when two would clash.
+    hints: a better name for links whose own name has no extension (Bluesky: .../com.atproto.sync.getBlob?...)."""
     names, seen = {}, set()
     for url, kind in items:
         u = urllib.parse.urlparse(url)
@@ -1072,8 +1073,14 @@ def batch_names(items: list[tuple[str, str]]) -> dict[str, str]:
         base = sanitize_filename(urllib.parse.unquote(tail)) or "file"
         stem, dot, ext = base.rpartition(".")
         if not dot or not re.fullmatch(r"[A-Za-z0-9]{2,5}", ext):
-            fmt = (urllib.parse.parse_qs(u.query).get("format") or [""])[0].lower()
-            stem, ext = base, fmt if re.fullmatch(r"[a-z0-9]{2,5}", fmt) else ("mp4" if kind == "video" else "jpg")
+            hint = sanitize_filename((hints or {}).get(url) or "")
+            h_stem, h_dot, h_ext = hint.rpartition(".")
+            if h_stem and h_dot and re.fullmatch(r"[A-Za-z0-9]{2,5}", h_ext):
+                stem, ext = h_stem, h_ext
+            else:
+                fmt = (urllib.parse.parse_qs(u.query).get("format") or [""])[0].lower()
+                fallback = {"video": "mp4", "audio": "mp3", "file": "bin"}.get(kind, "jpg")
+                stem, ext = base, fmt if re.fullmatch(r"[a-z0-9]{2,5}", fmt) else fallback
         stem = stem.encode()[:120].decode(errors="ignore") or "file"
         name, n = f"{stem}.{ext}", 2
         while name.lower() in seen:
@@ -1174,6 +1181,32 @@ def prefers_gallery(url: str) -> bool:
             host = host[len(prefix):]
     path = p.path or "/"
     return any(re.search(h, host) and re.search(pth, path) for h, pth in _PROFILE_PATTERNS)
+
+
+# Playlists and channels that yt-dlp (not gallery-dl) expands into many videos.
+_COLLECTION_PATTERNS = [
+    (r"(^|\.)youtube\.com$", r"^/(playlist|(@[^/]+|(channel|c|user)/[^/]+)(/(featured|videos|shorts|streams|playlists|releases|podcasts))?)/?$"),
+    (r"(^|\.)tiktok\.com$", r"^/@[^/]+/?$"),
+    (r"(^|\.)vimeo\.com$", r"^/((showcase|album)/\d+|channels/[^/]+)/?$"),
+    (r"(^|\.)soundcloud\.com$", r"^/[^/]+/sets/[^/]+/?$"),
+]
+# A link ending like this is one file, even on a gallery site (i.imgur.com/abc.jpg).
+_ONE_FILE_EXTS = DIRECT_EXTS | {"mp4", "webm", "mov", "m4v", "mkv", "avi", "flv", "ts", "gifv", "m3u8", "mpd"}
+
+
+def is_collection(url: str) -> bool:
+    """Does this link lead to many things (a subreddit, profile, channel, playlist or gallery)? Those are the
+    ones Grab lets you pick from. Every entry point (the app, the bookmarklet, the extension) asks here."""
+    url = unwrap_url(url)
+    if _ext(url) in _ONE_FILE_EXTS:
+        return False
+    if prefers_gallery(url):
+        return True
+    p = urllib.parse.urlsplit(url)
+    host = (p.hostname or "").lower()
+    if re.search(r"(^|\.)(youtube\.com|youtu\.be)$", host) and "list" in urllib.parse.parse_qs(p.query):
+        return True
+    return any(re.search(h, host) and re.search(pth, p.path or "/") for h, pth in _COLLECTION_PATTERNS)
 
 
 # Sites that watch for automated activity on logged-in accounts. Polite mode = one download at a
@@ -2512,7 +2545,10 @@ def _write_http_stream(
             confirm = extract_google_drive_confirm(pre_buf.decode("utf-8", "replace"), final_url or job.url)
             if confirm:
                 return confirm
-        if job.opts.mode != "direct":
+        # "Direct file" saves what the server sends; but a file picked from a page (it has a name of its own) that
+        # turns out to be a web page - a login wall, a viewer page - must fail, not be saved as "photo.jpg"
+        named = job.opts.filename
+        if job.opts.mode != "direct" or (named and not named.lower().endswith((".html", ".htm"))):
             raise RuntimeError("Server returned an HTML page instead of media")
 
     name = _pick_download_name(raw_name or job.opts.filename, final_url or job.url, job.title or "", ctype)

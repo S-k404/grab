@@ -1,10 +1,12 @@
 // Grab Stream Catcher - background service worker.
 // Watches each tab's network traffic for media (detect.js decides what counts), remembers what it
 // found per tab, shows a count on the toolbar icon, and sends a chosen stream to Grab - or, on sites
-// where you turned auto-download on, every video the page plays.
+// where you turned auto-download on, every video the page plays. It also takes what the pages' own
+// "Grab" buttons (overlay.js, reddit.js) and the Alt+Shift+D hotkey ask for.
 
 import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey } from "./detect.js";
 import { scanPage, scanStreams, mergeScans } from "./scan.js";
+import "./media.js";  // globalThis.grabMedia
 
 const GRAB_PORTS = [8765, 8766, 8767, 8768, 8769, 8770];
 const MAX_ITEMS = 40;
@@ -28,6 +30,12 @@ function save(tabId) {
 
 function visible(t) {
   return (t?.items || []).filter((i) => !i.hidden);
+}
+
+// the stream most likely to be the video you mean: a playlist over a plain file, then the highest quality
+function bestStream(tabId) {
+  return visible(tabs.get(tabId)).filter((i) => !i.drm)
+    .sort((a, b) => (b.manifest - a.manifest) || ((b.maxHeight || 0) - (a.maxHeight || 0)))[0];
 }
 
 function badge(tabId) {
@@ -263,21 +271,25 @@ async function findGrab(quiet = false) {
   return null;
 }
 
-async function addToGrab(port, { url, page, title, now, auto, direct }) {
+async function addToGrab(port, { url, page, title, now, auto, direct, once, kind }) {
   const r = await fetch(`http://127.0.0.1:${port}/api/ext/add`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url, page, title, now: !!now, auto: !!auto, direct: !!direct, user_agent: navigator.userAgent }),
+    body: JSON.stringify({ url, page, title, now: !!now, auto: !!auto, direct: !!direct, once: !!once, kind, user_agent: navigator.userAgent }),
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) return { ok: false, error: j.error || `Grab said ${r.status}` };
+  if (j.pick && j.open?.startsWith("/#pick=")) {  // a subreddit, profile, playlist...: you choose in Grab
+    await chrome.tabs.create({ url: `http://127.0.0.1:${port}${j.open}`, active: true });
+    return { ok: true, via: "pick" };
+  }
   return j.duplicate ? { ok: true, via: "grab", duplicate: true } : { ok: true, via: "grab" };
 }
 
-async function send({ url, page, title, now, direct }) {
+async function send({ url, page, title, now, direct, once, kind }) {
   const port = await findGrab();
   if (port) {
     await shareLogins(port).catch(() => {});
-    return addToGrab(port, { url, page, title, now, direct });
+    return addToGrab(port, { url, page, title, now, direct, once, kind });
   }
   // Grab isn't running: open it through its grab:// link (it starts and shows the link to confirm)
   const { grabKey } = await chrome.storage.local.get("grabKey");
@@ -423,6 +435,7 @@ async function scanTabStreams(tabId) {
 async function scanTab(tabId) {
   let frames;
   try {
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["media.js"] });  // scanPage uses it
     frames = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanPage });
   } catch {
     return { items: [], error: "This page can't be looked into (browser pages and the extension store are off-limits)." };
@@ -447,9 +460,69 @@ async function sendMany({ page, title, items }) {
   return r.ok ? { ok: true, added: j.added } : { ok: false, error: j.error || `Grab said ${r.status}` };
 }
 
+// ---------------------------------------------------------------- hover button, hotkey and Reddit buttons
+// The page's address and title always come from the tab itself, never from what the page's script sends.
+
+// feeds of many posts: downloading "the page" there would fetch the whole feed, not what you pointed at
+const FEEDS = /^(x\.com|twitter\.com|reddit\.com|instagram\.com|youtube\.com|tiktok\.com|facebook\.com|threads\.(net|com)|bsky\.app)$/;
+const web = (u) => /^https?:\/\//i.test(u || "");
+
+/** A picture or video from the hover button or the hotkey. item: {kind, url ("" for blob: videos), post} */
+async function grabHovered(tab, item = {}) {
+  await ready;
+  const page = tab?.url || "";
+  if (!web(page)) return { ok: false, error: "Only web pages can be downloaded" };
+  let url = web(item.url) ? item.url : "", direct = false, title = "", referer = page;
+  if (item.kind === "image") {
+    if (!url) return { ok: false, error: "This picture has no link of its own" };
+    direct = true;  // as it is, under its own name
+  } else {
+    const post = web(item.post) ? item.post : "";
+    if (url && !(post && new URL(url).hostname === "v.redd.it")) {  // (Reddit's plain video files have no sound)
+      direct = !/\.(m3u8|mpd)(\?|#|$)/i.test(url);
+      title = tab.title || "";
+    } else {
+      // fed in pieces: the post it's in, the page if it's one video Grab knows, the best stream seen, else the page
+      const known = post || videoPage(page)?.url;
+      const stream = known ? null : bestStream(tab.id);
+      if (stream) {
+        url = stream.url;
+        direct = !!stream.direct;
+        title = tab.title || "";
+      } else if (known || !FEEDS.test(siteOf(page))) {
+        url = referer = known || page;  // a page link: no Referer, Grab reads the site itself
+      } else {
+        return { ok: false, error: "Open the post first, then press Grab" };
+      }
+    }
+  }
+  const r = await send({ url, page: referer, title, direct, once: true, kind: item.kind === "image" ? "image" : undefined });
+  flash(tab.id, r.ok);
+  return r;
+}
+
+async function redditPost(tab, permalink) {
+  const url = grabMedia.redditUrl(permalink);
+  if (!url || siteOf(tab?.url || "") !== "reddit.com") return { ok: false, error: "Not a Reddit post" };
+  const r = await send({ url, page: url, title: "", once: true });
+  flash(tab.id, r.ok);
+  return r;
+}
+
+// Alt+Shift+D: download what's under the mouse. Only the frame that has the mouse on a picture or video answers.
+async function hoverDownload(tabId) {
+  const r = await chrome.tabs.sendMessage(tabId, { type: "hovered" }).catch(() => null);
+  if (r) return r;
+  const error = "Point at a picture or video first";
+  chrome.action.setBadgeText({ tabId, text: "?" }).catch(() => {});
+  setTimeout(() => badge(tabId), 2500);
+  chrome.tabs.sendMessage(tabId, { type: "grabNote", text: error }, { frameId: 0 }).catch(() => {});
+  return { ok: false, error };
+}
+
 // ---------------------------------------------------------------- popup + right-click menu
 
-chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   (async () => {
     await ready;
     if (msg.type === "list") {
@@ -470,6 +543,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       return { running: !!port, site };
     }
     if (msg.type === "send") return send(msg);
+    if (msg.type === "grabMedia") return sender.tab ? grabHovered(sender.tab, msg.item) : { ok: false };
+    if (msg.type === "redditPost") return redditPost(sender.tab, msg.permalink);
     if (msg.type === "sharing") {
       const { sharedSites = [], sharedAt = 0, shareError = "" } = await chrome.storage.local.get(["sharedSites", "sharedAt", "shareError"]);
       return { on: await sharingOn(), sites: sharedSites, at: sharedAt, error: shareError, all: Object.keys(SHARE_SITES) };
@@ -494,7 +569,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
 });
 
 // handles for the end-to-end test (tests/test_extension_e2e.py), harmless otherwise
-globalThis.grabCatcher = { tabs, send, quickDownload, findGrab, shareLogins, stopSharing, maybeConnect, setAuto, autoStatus, flushPending, scanTab, sendMany,
+globalThis.grabCatcher = { tabs, send, quickDownload, hoverDownload, findGrab, shareLogins, stopSharing, maybeConnect, setAuto, autoStatus, flushPending, scanTab, sendMany,
                            resetThrottle: () => { lastAttempt = 0; lastShare = 0; } };
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -511,9 +586,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   let url = info.menuItemId === "grab-page" ? page : (info.srcUrl || info.linkUrl || page);
   if (url.startsWith("blob:") || url.startsWith("data:")) {
     // the player feeds the video in pieces (no real URL): use the best stream we saw, or the page itself
-    const best = visible(tabs.get(tab.id)).filter((i) => !i.drm)
-      .sort((a, b) => (b.manifest - a.manifest) || ((b.maxHeight || 0) - (a.maxHeight || 0)))[0];
-    url = best ? best.url : page;
+    url = bestStream(tab.id)?.url || page;
   }
   const r = await send({ url, page, title: tab?.title || "" });
   flash(tab.id, r.ok);
@@ -529,4 +602,9 @@ async function quickDownload(tab) {
   flash(tab.id, r.ok);
   return r;
 }
-chrome.commands.onCommand.addListener((command, tab) => { if (command === "download-page") quickDownload(tab); });
+chrome.commands.onCommand.addListener(async (command, tab) => {
+  if (command === "download-page") return quickDownload(tab);
+  if (command !== "download-hovered") return;
+  tab ||= (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+  if (tab) await hoverDownload(tab.id);
+});

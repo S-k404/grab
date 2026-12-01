@@ -21,4 +21,4 @@ jobs:
       - name: Install Grab and test dependencies
         run: python -m pip install -e ".[test]"
       - name: Run platform and offline tests
-        run: python -m pytest -q tests/test_win32_compat.py tests/test_queue.py tests/test_schedule.py tests/test_ui.py tests/test_formats.py tests/test_web.py -p no:cacheprovider
+        run: python -m pytest -q tests/test_win32_compat.py tests/test_queue.py tests/test_schedule.py tests/test_ui.py tests/test_formats.py tests/test_web.py tests/test_listing.py -p no:cacheprovider

@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="grab-ui" content="1">
 <title>Grab</title>
 <style>
 :root {
@@ -271,6 +272,36 @@ dialog#settings { width: min(800px, calc(100vw - 32px)); }
   .job, .job.child { grid-template-columns: 84px minmax(0, 1fr); }
   .chiplink { max-width: 60%; }
 }
+
+/* ---- picker: choose what to download ---- */
+dialog#picker { width: min(1040px, calc(100vw - 24px)); height: min(780px, calc(100vh - 32px)); max-width: none; max-height: none; }
+dialog#picker[open] { display: flex; flex-direction: column; }
+.pkh, .pkbar, .pkf { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 16px; }
+.pkh { flex-wrap: nowrap; }
+.pkh, .pkbar { border-bottom: 1px solid var(--line); }
+.pkf { border-top: 1px solid var(--line); }
+.pkname { flex: 1; min-width: 0; }
+.pkname .t { font-weight: 650; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pkbar .kindopt, .pkbar .search { height: 30px; font-size: 12.5px; }
+.pkbody { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px; outline: none; }
+.pkgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.pktile { position: relative; aspect-ratio: 1; border-radius: 9px; overflow: hidden; border: 2px solid transparent; background: var(--panel-2);
+  padding: 0; cursor: pointer; color: var(--faint); user-select: none; -webkit-user-select: none; }
+.pktile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pktile.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.pkimg { position: absolute; inset: 0; display: grid; place-items: center; }
+.pkimg img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.pktick { position: absolute; top: 6px; right: 6px; width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid #fff; background: rgba(0,0,0,.3);
+  display: grid; place-items: center; color: transparent; font-size: 12px; box-shadow: 0 0 3px rgba(0,0,0,.45); }
+.pktile.on .pktick { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.pkbadge { position: absolute; top: 6px; left: 6px; display: inline-flex; align-items: center; gap: 4px; background: rgba(0,0,0,.72); color: #fff;
+  font-size: 10.5px; padding: 1px 6px; border-radius: 4px; font-variant-numeric: tabular-nums; }
+.pkcap { position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 7px 5px; font-size: 11px; text-align: left; color: #fff;
+  background: linear-gradient(transparent, rgba(0,0,0,.75)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pkmsg { display: grid; gap: 6px; justify-items: center; text-align: center; color: var(--muted); padding: 22px 8px; }
+.pkmsg .bad { color: var(--err); }
+.pkmsg .loginfix { justify-content: center; }
+@media (max-width: 700px) { .pkgrid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); } }
 </style>
 </head>
 <body>
@@ -424,6 +455,9 @@ dialog#settings { width: min(800px, calc(100vw - 32px)); }
         <h4 style="margin-top:20px">History</h4>
         <label class="check"><input type="checkbox" id="keep_history"> Remember finished and failed downloads between launches</label>
         <div class="help">Turn this off and the list starts empty each time you open Grab; only downloads still waiting come back. Your files are never touched.</div>
+        <h4 style="margin-top:20px">Picking</h4>
+        <label class="check"><input type="checkbox" id="pick_first"> When I paste a profile, subreddit, channel or playlist, let me pick what to download</label>
+        <div class="help">Grab shows thumbnails and downloads only what you tick. Turn this off to download everything straight away.</div>
       </section>
 
       <section class="pane" data-pane="speed" hidden>
@@ -501,6 +535,34 @@ dialog#settings { width: min(800px, calc(100vw - 32px)); }
     </div>
   </div>
 </dialog>
+<dialog id="picker" aria-labelledby="pkTitle">
+  <div class="pkh">
+    <div class="pkname"><div class="t" id="pkTitle"></div><div class="meta" id="pkSub"></div></div>
+    <button class="btn sm" id="pkMore" hidden>Load more</button>
+    <button class="ibtn" id="pkClose" title="Close (Esc)"><svg class="i" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="pkbar">
+    <div class="seg" id="pkKind"><button data-k="all" class="on">All</button><button data-k="image">Photos</button><button data-k="video">Videos</button></div>
+    <select id="pkMin" class="kindopt" aria-label="Smallest size" title="Hide small pictures (items of unknown size always show)">
+      <option value="0">Any size</option><option value="200">200 px or bigger</option><option value="500">500 px or bigger</option><option value="1000">1000 px or bigger</option></select>
+    <input type="search" id="pkQ" class="search" placeholder="Filter by title (⌘F)" aria-label="Filter by title">
+    <span class="spacer"></span>
+    <button class="btn ghost sm" id="pkAll" title="Tick everything shown (⌘A)">Select all</button>
+    <button class="btn ghost sm" id="pkNone">None</button>
+  </div>
+  <div class="pkbody" id="pkBody" tabindex="-1" autofocus>
+    <div class="pkmsg" id="pkMsg"></div>
+    <div class="pkgrid" id="pkGrid"></div>
+  </div>
+  <div class="pkf">
+    <button class="btn ghost sm" id="pkWatch">Watch for new posts instead</button>
+    <span class="spacer"></span>
+    <span class="help" id="pkHidden"></span>
+    <button class="btn ghost sm" id="pkSkip" hidden>Skip this link</button>
+    <button class="btn" id="pkEverything">Download all instead</button>
+    <button class="btn primary" id="pkGo" disabled>Download selected</button>
+  </div>
+</dialog>
 <div class="dropzone" id="dropzone" hidden><div><svg class="i" viewBox="0 0 16 16" style="width:34px;height:34px"><path d="M8 2.5v8M4.5 7.5 8 11l3.5-3.5M3 13.5h10"/></svg><b>Drop links or a .txt file</b></div></div>
 <div class="toast" id="toast"></div>
 
@@ -540,7 +602,7 @@ const PRESETS = [
 ];
 const FIELDS = ["out_dir","cookies_browser","cookies_file","container","items","rate_limit","fragments","aria2_conns","referer",
                 "archive","expand_playlists","aria2","aria2_streams","smart","folders","media","compat","sub_langs","sponsorblock","chapters","thumbnail","polite","auto_update","update_channel",
-                "speed_limit","limit_only_window","limit_start","limit_end","window_on","window_start","window_end","pause_outside","keep_awake","keep_history"];
+                "speed_limit","limit_only_window","limit_start","limit_end","window_on","window_start","window_end","pause_outside","keep_awake","keep_history","pick_first"];
 const STATUS = {running: "Downloading", queued: "Queued", paused: "Paused", done: "Done", skipped: "Already had", error: "Failed", cancelled: "Cancelled"};
 
 let cfg, prefs = {}, filter = "all", query = "", jobsCache = [], queuedTotal = 0;
@@ -619,12 +681,13 @@ async function init() {
     b === "extension" ? "Brave extension (shared)" : b ? b[0].toUpperCase() + b.slice(1) : "None"}</option>`).join("");
   const vals = {auto_update: true, update_channel: "stable", speed_limit: 0, limit_only_window: false, limit_start: "09:00",
                 limit_end: "23:00", window_on: false, window_start: "01:00", window_end: "07:00", pause_outside: true,
-                keep_awake: true, keep_history: true, ...cfg.defaults, workers: cfg.workers, ...prefs};
+                keep_awake: true, keep_history: true, pick_first: true, ...cfg.defaults, workers: cfg.workers, ...prefs};
   for (const k of ["compat"]) vals[k] = String(vals[k] ?? true);
   for (const f of FIELDS) { const el = $("#" + f); if (el.type === "checkbox") el.checked = !!vals[f]; else el.value = vals[f] ?? ""; }
   $("#workers").value = vals.workers; $("#workersVal").textContent = vals.workers;
   renderPresets(); showFolder(); updateLoginChip(cfg.shared_logins);
   $("#cookies_browser").addEventListener("change", () => updateLoginChip());
+  $("#pick_first").addEventListener("change", () => updateProfileHint());
   document.querySelectorAll("#adv input, #adv select, #settings input, #settings select, #cookies_browser").forEach(el => el.addEventListener("change", savePrefs));
   $("#workers").addEventListener("input", () => $("#workersVal").textContent = $("#workers").value);
   const code = native
@@ -673,15 +736,19 @@ window.addEventListener("drop", async e => {
 });
 function appendLinks(text) { ta.value += (ta.value && !ta.value.endsWith("\n") ? "\n" : "") + text.trim() + "\n"; updateCount(); ta.focus(); }
 
-async function go(text, extra = {}) {
+async function go(text, extra = {}, {pickable = true} = {}) {
   const urls = (text ?? ta.value).trim();
   if (!urls) { toast("Paste at least one link first"); ta.focus(); return; }
   savePrefs();
-  const r = await api("/api/add", {urls, options: {...readOpts(), ...extra}, now: !$("#nowBox").hidden && $("#startNow").checked});
-  if (!r.added) { toast("No valid links found"); return; }
+  const options = {...readOpts(), ...extra}, now = !$("#nowBox").hidden && $("#startNow").checked;
+  const r = await api("/api/add", {urls, options, now, ...(pickable && $("#pick_first").checked ? {} : {pick: false})});
+  const picks = r.pick || [];   // profiles, playlists...: nothing was added yet, you choose first
+  if (!r.added && !picks.length) { toast("No valid links found"); return r; }
   if (text === undefined) { ta.value = ""; updateCount(); updateProfileHint(); autoGrow(); updateAnalyzeBtn(); $("#clipFrom").value = $("#clipTo").value = ""; }
-  toast(`Added ${r.added} download${r.added > 1 ? "s" : ""}`);
+  if (r.added) toast(`Added ${r.added} download${r.added > 1 ? "s" : ""}`);
   filter = "all"; tick();
+  if (picks.length) openPicker(picks, options, {now, fromBox: text === undefined});
+  return r;
 }
 $("#go").onclick = () => go();
 
@@ -739,8 +806,7 @@ window.grabClipboardResult = (text, then) => {
 window.grabIncoming = (url, extra = {}) => {
   const {key, ...opts} = extra;
   if (key && key === cfg?.send_key) {  // from your own Send to Grab button / extension: just download
-    go(url, opts.referer ? opts : {});
-    toast("Downloading " + (opts.title || new URL(url).hostname));
+    go(url, opts.referer ? opts : {}).then(r => { if (!r?.pick) toast("Downloading " + (opts.title || new URL(url).hostname)); });
     return;
   }
   opts.referer ? showBanner(`Stream from ${opts.title || new URL(opts.referer).hostname}`, [url], url, opts)
@@ -750,6 +816,14 @@ window.grabPasteAndGo = text => go(text);
 function handleHash() {
   const added = location.hash.match(/^#added=(.*)$/);
   if (added) { history.replaceState(null, "", "/"); toast("Downloading " + decodeURIComponent(added[1]).slice(0, 80)); return; }
+  const picked = location.hash.match(/^#pick=([^&]*)(?:&key=(.*))?$/);
+  if (picked) {
+    const u = decodeURIComponent(picked[1]), key = decodeURIComponent(picked[2] || "");
+    history.replaceState(null, "", "/");
+    // with Grab's key (the bookmarklet and extension add it) open the picker; a link some website made only pre-fills
+    if (u) key === cfg?.send_key ? openPicker(u) : window.grabIncoming(u);
+    return;
+  }
   const m = location.hash.match(/^#add=(.*)$/);
   if (m) { const u = decodeURIComponent(m[1]); history.replaceState(null, "", "/"); if (u) window.grabIncoming(u); }
 }
@@ -830,9 +904,13 @@ async function analyzeLink() {
       : `${r.count || "?"} ${r.item_kind === "files" ? "files" : "videos"} ${r.item_kind === "files" ? "on this page" : "in this playlist/channel"}`;
     panel.innerHTML = head(what + (r.uploader ? " · " + r.uploader : "")) +
       (r.first?.length ? `<div class="help">Starts with: ${esc(r.first.join(" · "))}</div>` : "") +
-      `<div class="an-row"><button class="btn primary" id="anAll">Download all</button>${r.item_kind === "files" ? "" : `<button class="btn" id="anWatch">Watch for new posts instead</button>`}
+      `<div class="an-row"><button class="btn primary" id="anPick">Pick items…</button><button class="btn" id="anAll">Download all</button>${r.item_kind === "files" ? "" : `<button class="btn" id="anWatch">Watch for new posts instead</button>`}
        <span>Tip: limit it with “Only items” under More options, e.g. 1-20.</span></div>`;
-    $("#anAll").onclick = () => { panel.hidden = true; go(); };
+    $("#anPick").onclick = () => {
+      panel.hidden = true; ta.value = ""; updateCount(); updateProfileHint(); updateAnalyzeBtn();
+      openPicker(url, readOpts(), {fromBox: true});
+    };
+    $("#anAll").onclick = () => { panel.hidden = true; go(undefined, {}, {pickable: false}); };
     if ($("#anWatch")) $("#anWatch").onclick = () => { panel.hidden = true; $("#watchInstead").hidden = false; setView("watch"); $("#wUrl").value = url; ta.value = ""; updateCount(); updateProfileHint(); };
   } else {
     const opts = r.options.map((o, i) => `<label class="an-opt"><input type="radio" name="anq" value="v:${o.height}" ${i === 0 ? "checked" : ""}>
@@ -886,7 +964,7 @@ function loginFix(current, site, attr, problem) {
     `<button data-browser="${b.id}" title="Retry using your ${esc(b.name)} login">${b.id === current ? "Retry with " : "Use "}${esc(b.name)}</button>`).join("")}</div>`;
 }
 document.addEventListener("click", async e => {
-  const b = e.target.closest(".loginfix:not([data-anfix]) [data-browser]"); if (!b) return;
+  const b = e.target.closest(".loginfix:not([data-anfix]):not([data-pickfix]) [data-browser]"); if (!b) return;
   e.stopPropagation();
   const box = b.closest(".loginfix"), browser = b.dataset.browser, name = b.textContent.replace(/^(Use|Retry with) /, "");
   if (box.dataset.wfix) {
@@ -974,9 +1052,11 @@ $("#wList").addEventListener("change", e => {
 function updateProfileHint() {
   const links = linksIn(ta.value), prof = links.filter(isProfile);
   $("#profileHint").hidden = !prof.length;
+  const asks = $("#pick_first").checked && !$("#items").value.trim();
   if (prof.length) $("#profileText").textContent = prof.length === 1
-    ? "This is a whole channel/profile: Download gets all its posts (limit with “Only items” under More options)."
-    : `${prof.length} of these are whole channels/profiles.`;
+    ? (asks ? "This is a whole channel/profile: Download shows its posts so you can pick."
+      : "This is a whole channel/profile: Download gets all its posts (limit with “Only items” under More options).")
+    : `${prof.length} of these are whole channels/profiles${asks ? ": you pick what to get from each" : ""}.`;
 }
 ta.addEventListener("input", updateProfileHint);
 $("#watchInstead").onclick = () => {
@@ -985,6 +1065,225 @@ $("#watchInstead").onclick = () => {
   setView("watch"); $("#wUrl").value = prof[0] || ""; $("#wUrl").dispatchEvent(new Event("input"));
   if (prof.length > 1) toast("Add the others one at a time: " + prof.slice(1).join(", "));
 };
+
+// ---------- picker: choose what to download from a subreddit, profile, channel, playlist or gallery ----------
+const pkd = $("#picker"), pkGrid = $("#pkGrid"), PK_PAGE = 60;
+const pk = {queue: [], total: 0, job: null, items: [], chosen: new Set(), kind: "all", anchor: null, seq: 0};
+
+function openPicker(urls, options, extra = {}) {
+  const jobs = [].concat(urls).filter(Boolean).map(url => ({url, options: {...(options || readOpts())}, now: false, fromBox: false, ...extra}));
+  if (!jobs.length) return;
+  pk.queue.push(...jobs);
+  pk.total += jobs.length;
+  if (pkd.open) return drawPicker();   // already choosing: these wait their turn
+  pkd.showModal();
+  nextPick();
+}
+window.grabPick = urls => openPicker(urls);   // Grab.app: "Paste Link and Download" in the menu bar
+
+function nextPick() {
+  pk.job = pk.queue.shift() || null;
+  pk.seq++;
+  if (!pk.job) { pk.total = 0; return pkd.close(); }
+  Object.assign(pk, {items: [], chosen: new Set(), kind: "all", anchor: null, next: 0, source: pk.job.url, title: "", site: "",
+                     listing: "", error: null, busy: false, sending: false});
+  $("#pkQ").value = ""; $("#pkMin").value = "0";
+  document.querySelectorAll("#pkKind button").forEach(b => b.classList.toggle("on", b.dataset.k === "all"));
+  pkGrid.innerHTML = "";
+  $("#pkBody").focus();
+  loadPick();
+}
+
+async function loadPick() {
+  const seq = ++pk.seq, job = pk.job, first = !pk.items.length;
+  pk.busy = true; pk.error = null; drawPicker();
+  let r;
+  try { r = await api("/api/list", {url: job.url, options: job.options, start: pk.next, count: PK_PAGE, listing: pk.listing}); }
+  catch { r = {kind: "error", error: "Couldn't reach Grab"}; }
+  if (seq !== pk.seq) return;          // closed, skipped or retried meanwhile
+  pk.busy = false;
+  if (r.kind !== "error" && !Array.isArray(r.items)) r = {kind: "error", error: r.error || "Couldn't list this link"};
+  if (r.kind === "error") { pk.error = r; return drawPicker(); }
+  if (r.kind === "single" && first) return downloadAll();   // nothing to choose between
+  Object.assign(pk, {source: r.source, title: r.title, site: r.site, listing: r.listing, next: r.next});
+  const have = new Set(pk.items.map(i => i.url));
+  for (const it of r.items.filter(i => !have.has(i.url) && have.add(i.url))) {
+    pk.items.push(it);
+    pkGrid.appendChild(pkTile(it, pk.items.length - 1, r.listing));
+  }
+  drawPicker();
+}
+
+function pkTile(it, n, listing) {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "pktile"; b.dataset.n = n; b.tabIndex = -1;
+  const dims = it.w && it.h ? `${it.w}×${it.h}` : "";
+  const what = {image: "image", video: "video", audio: "audio", post: "link", file: "file"}[it.kind] || "file";
+  b.title = [it.title, dims, it.size ? bytes(it.size) : ""].filter(Boolean).join("\n");
+  b.setAttribute("aria-label", it.title || `${what} ${n + 1}`);
+  b.innerHTML = `<span class="pkimg">${icon(what === "link" ? "link" : what, 26)}</span>
+    ${it.kind === "image" ? "" : `<span class="pkbadge">${it.duration ? clock(it.duration) : what}</span>`}
+    <span class="pktick">✓</span><span class="pkcap">${esc(it.title || dims || what)}</span>`;
+  if (it.thumb) {
+    const img = document.createElement("img");
+    img.loading = "lazy"; img.referrerPolicy = "no-referrer"; img.alt = "";
+    img.onerror = () => {      // sites that refuse hotlinking: let Grab fetch it
+      if (img.dataset.proxied) return img.remove();
+      img.dataset.proxied = "1";
+      img.src = `/api/pickthumb?l=${encodeURIComponent(listing)}&i=${encodeURIComponent(it.id)}`;
+    };
+    img.src = it.thumb;
+    b.querySelector(".pkimg").appendChild(img);
+  }
+  return b;
+}
+
+// the same rule as the extension's filter: things whose size isn't known always pass
+function pkMatches(it) {
+  const min = Number($("#pkMin").value), q = $("#pkQ").value.trim().toLowerCase();
+  return (pk.kind === "all" || it.kind === pk.kind) && (!min || !(it.w || it.h) || Math.max(it.w || 0, it.h || 0) >= min)
+    && (!q || (it.title || "").toLowerCase().includes(q));
+}
+const pkShown = () => [...pkGrid.children].filter(t => !t.hidden);
+
+function drawPicker() {
+  if (!pk.job) return;
+  let hiddenOn = 0;
+  for (const t of pkGrid.children) {
+    const it = pk.items[Number(t.dataset.n)], on = pk.chosen.has(it.url);
+    t.hidden = !pkMatches(it);
+    t.classList.toggle("on", on);
+    t.setAttribute("aria-pressed", String(on));
+    if (on && t.hidden) hiddenOn++;
+  }
+  const shown = pkShown();
+  if (shown.length && !shown.some(t => t.tabIndex === 0)) { for (const t of pkGrid.children) t.tabIndex = -1; shown[0].tabIndex = 0; }
+
+  $("#pkTitle").textContent = pk.title || pk.job.url;
+  $("#pkSub").textContent = [pk.site, pk.items.length ? `Showing ${pk.items.length}` : "",
+    pk.total > 1 ? `Link ${pk.total - pk.queue.length} of ${pk.total}` : ""].filter(Boolean).join(" · ");
+  $("#pkMore").hidden = !pk.items.length || pk.next == null;
+  $("#pkMore").disabled = pk.busy;
+  $("#pkMore").textContent = pk.busy ? "Loading…" : "Load more";
+
+  const e = pk.error;
+  const msg = e ? `<div class="bad">${esc(e.error)}</div>${e.tip ? `<div class="tip">${esc(e.tip)}</div>` : ""}
+      ${e.needs_login ? loginFix(pk.job.options.cookies_browser, (pk.job.url.match(/\/\/(?:www\.)?([^\/?#]+)/) || [])[1], 'data-pickfix="1"') : ""}
+      <button class="btn sm" id="pkRetry">Try again</button>`
+    : pk.busy && !pk.items.length ? `<div>Looking at ${esc(pk.job.url)}…</div><div class="help">A big profile can take a minute. Nothing is downloaded yet.</div>`
+    : !pk.busy && !pk.items.length ? "<div>Nothing to pick here. “Download all instead” tries the link as it is.</div>"
+    : pk.items.length && !shown.length ? "<div>Nothing matches these filters.</div>" : "";
+  if ($("#pkMsg").dataset.html !== msg) { $("#pkMsg").innerHTML = msg; $("#pkMsg").dataset.html = msg; }
+  $("#pkMsg").hidden = !msg;
+
+  const n = pk.chosen.size;
+  $("#pkGo").textContent = n ? `Download ${n} selected` : "Download selected";
+  $("#pkGo").disabled = !n || pk.sending;
+  $("#pkHidden").textContent = hiddenOn ? `${hiddenOn} of them hidden by the filters` : "";
+  $("#pkSkip").hidden = !pk.queue.length;
+}
+
+function pkFinished(message) { nextPick(); toast(message); filter = "all"; tick(); }
+
+async function pkSend(path, body, message) {
+  const job = pk.job;
+  if (!job || pk.sending) return;
+  pk.sending = true; drawPicker();
+  let r;
+  try { r = await api(path, body); } catch { r = {error: "Couldn't reach Grab"}; }
+  if (pk.job !== job) return tick();
+  pk.sending = false;
+  if (!r.added) { pk.error = {error: r.error || "Couldn't add that link"}; return drawPicker(); }
+  pkFinished(message(r.added));
+}
+function downloadPicked() {
+  const items = pk.items.filter(i => pk.chosen.has(i.url)).map(({url, page, kind, name}) => ({url, page, kind, name}));
+  if (items.length) pkSend("/api/add_picked", {source: pk.source, title: pk.title, items, options: pk.job.options, now: pk.job.now},
+                           n => `Added ${n} picked`);
+}
+function downloadAll() {
+  pkSend("/api/add", {urls: pk.job.url, options: pk.job.options, now: pk.job.now, pick: false}, n => `Added ${n} download${n > 1 ? "s" : ""}`);
+}
+
+window.grabPickSelectAll = () => {
+  if (!pkd.open) return false;
+  pkShown().forEach(t => pk.chosen.add(pk.items[Number(t.dataset.n)].url));
+  drawPicker();
+  return true;
+};
+function pkFocus(tile) {
+  for (const t of pkGrid.children) t.tabIndex = t === tile ? 0 : -1;
+  tile.focus();
+  tile.scrollIntoView({block: "nearest"});
+}
+pkGrid.addEventListener("click", e => {
+  const t = e.target.closest(".pktile"); if (!t) return;
+  const n = Number(t.dataset.n), url = pk.items[n].url;
+  const shown = pkShown().map(x => Number(x.dataset.n)), from = shown.indexOf(pk.anchor), to = shown.indexOf(n);
+  if (e.shiftKey && from >= 0 && to >= 0) {   // everything between the last one you clicked and this one
+    shown.slice(Math.min(from, to), Math.max(from, to) + 1).forEach(i => pk.chosen.add(pk.items[i].url));
+  } else pk.chosen.has(url) ? pk.chosen.delete(url) : pk.chosen.add(url);
+  pk.anchor = n;
+  pkFocus(t);
+  drawPicker();
+});
+pkd.addEventListener("keydown", e => {
+  const mod = e.metaKey || e.ctrlKey, key = e.key.toLowerCase();
+  if (mod && key === "a" && !e.target.matches("input[type=search]")) { e.preventDefault(); e.stopPropagation(); window.grabPickSelectAll(); return; }
+  if (mod && key === "f") { e.preventDefault(); e.stopPropagation(); $("#pkQ").focus(); return; }
+  if (e.key === "Enter") {
+    if (e.target.closest("button:not(.pktile), select, input")) return;   // that control's own Enter
+    e.preventDefault();
+    downloadPicked();
+    return;
+  }
+  if (mod || e.altKey || !e.key.startsWith("Arrow") || e.target.matches("input, select")) return;
+  const shown = pkShown();
+  if (!shown.length) return;
+  e.preventDefault();
+  const at = shown.indexOf(e.target);
+  if (at < 0) return pkFocus(shown[0]);
+  const columns = shown.filter(t => t.offsetTop === shown[0].offsetTop).length || 1;
+  const step = {ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns}[e.key];
+  pkFocus(shown[Math.max(0, Math.min(shown.length - 1, at + step))]);
+});
+pkd.addEventListener("close", () => {
+  if (pkd.open || (!pk.job && !pk.queue.length)) return;
+  // closed without choosing: links you had typed or pasted go back in the box
+  const back = [pk.job, ...pk.queue].filter(j => j?.fromBox).map(j => j.url);
+  pk.job = null; pk.queue = []; pk.total = 0; pk.seq++;
+  if (back.length) { appendLinks(back.join("\n")); autoGrow(); updateAnalyzeBtn(); updateProfileHint(); }
+});
+$("#pkClose").onclick = () => pkd.close();
+$("#pkSkip").onclick = () => nextPick();
+$("#pkMore").onclick = () => loadPick();
+$("#pkAll").onclick = () => window.grabPickSelectAll();
+$("#pkNone").onclick = () => { pk.chosen.clear(); drawPicker(); };
+$("#pkKind").onclick = e => {
+  const b = e.target.closest("[data-k]"); if (!b) return;
+  pk.kind = b.dataset.k;
+  document.querySelectorAll("#pkKind button").forEach(x => x.classList.toggle("on", x === b));
+  drawPicker();
+};
+$("#pkMin").onchange = () => drawPicker();
+$("#pkQ").addEventListener("input", () => drawPicker());
+$("#pkMsg").addEventListener("click", e => { if (e.target.closest("#pkRetry")) loadPick(); });
+$("#pkGo").onclick = () => downloadPicked();
+$("#pkEverything").onclick = () => downloadAll();
+$("#pkWatch").onclick = () => {
+  const url = pk.job.url;
+  pk.job.fromBox = false;       // it goes to the watch box instead
+  pkd.close();
+  setView("watch"); $("#wUrl").value = url; $("#wUrl").dispatchEvent(new Event("input"));
+};
+// "Use Chrome / Safari…" when the site wants a login: make that Grab's login, then list again
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-pickfix] [data-browser]"); if (!b) return;
+  e.stopPropagation(); e.preventDefault();
+  $("#cookies_browser").value = b.dataset.browser; savePrefs();
+  pk.job.options.cookies_browser = b.dataset.browser;
+  loadPick();
+}, true);
 
 // ---------- schedule ----------
 let sched = {window_open: true};

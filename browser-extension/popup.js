@@ -1,5 +1,6 @@
 import { videoPage } from "./detect.js";
 import { pickItems } from "./scan.js";
+import "./media.js";  // globalThis.grabMedia
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -23,7 +24,7 @@ async function sendIt(btn, payload) {
   btn.textContent = "Sending…";
   const r = await ask({ type: "send", page, title: tab?.title || "", ...payload });
   if (r?.ok) {
-    btn.textContent = r.via === "grab" ? "Added ✓" : "Opening Grab…";
+    btn.textContent = r.via === "grab" ? "Added ✓" : r.via === "pick" ? "Pick in Grab ✓" : "Opening Grab…";
     btn.classList.add("done");
   } else {
     btn.textContent = "Failed";
@@ -145,7 +146,7 @@ $("#scanBtn").onclick = async () => {
   $("#grid").innerHTML = `<div class="empty small" style="grid-column: 1 / -1">Looking through the page…</div>`;
   const r = await ask({ type: "scan", tabId: tab.id });
   scanned = r.items || [];
-  chosen = new Set(scanned.map((i) => i.url));  // all ticked: untick what you don't want
+  chosen = new Set();  // nothing ticked: you pick what you want
   drawGrid(r.error);
 };
 $("#back").onclick = () => {
@@ -234,6 +235,26 @@ async function setAuto(change) {
 $("#autoSite").onchange = (e) => setAuto({ site: e.target.checked });
 $("#autoAll").onchange = (e) => setAuto({ all: e.target.checked });
 showAuto();
+
+// the Grab button on pictures and videos (a switch per site), and on Reddit posts
+async function showButtons() {
+  const { overlay = {}, reddit } = await chrome.storage.local.get(["overlay", "reddit"]);
+  const web = page.startsWith("http");
+  $("#hoverHost").textContent = (web && grabMedia.siteOf(page)) || "this site";
+  $("#hoverOn").checked = web && grabMedia.buttonOn(page, overlay);
+  $("#hoverOn").disabled = !web;
+  $("#redditRow").hidden = !web || grabMedia.siteOf(page) !== "reddit.com";
+  $("#redditOn").checked = reddit !== false;
+}
+$("#hoverOn").onchange = async (e) => {
+  const { overlay = {} } = await chrome.storage.local.get("overlay");
+  const site = grabMedia.siteOf(page);
+  const off = (overlay.off || []).filter((s) => site !== s && !site.endsWith("." + s));
+  if (!e.target.checked) off.push(site);
+  await chrome.storage.local.set({ overlay: { all: true, off } });
+};
+$("#redditOn").onchange = (e) => chrome.storage.local.set({ reddit: e.target.checked });
+showButtons();
 
 // logins shared with Grab
 async function showSharing(s) {

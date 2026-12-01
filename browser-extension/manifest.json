@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Grab Stream Catcher",
-  "version": "1.3.0",
-  "description": "Finds the video and audio streams a page plays (HLS, DASH, MP4\u2026) and sends them to Grab to download.",
+  "version": "1.4.0",
+  "description": "Sends the pictures, videos and streams you pick to Grab: a button on what you point at, buttons on Reddit posts, and more.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAj9SIQ4/BPWpzHAAmm987hxYwIBL8DUqeQo3Kk/J4majvbSNiHGly6Wl0H9rIrr7FfclVCCXEO27DKk7FbTiPYCu3Qop8LXgfMtK2P7e1fsXON6g69Wr6FGFr1xp2/Yw7z0Nnhb9nVakxBUU/yua6zr4OmT2teM1ZgpJVKrMRq9jB8DbnRbH9YpWAKKLilrS7xhoGMRXtFETnEeODB4SOy2PCR2MhB5Mxa8VUHCqixg965EEJnnzAv6Sn7rkwUi6l4+wOY+RFgNYgZxWLGhvt4KizyrtJouDTK6ro7+0OAtYkspzkyH/oyvhyRPeN0U5AIDqOXSPpHnGUDcOvOLOHWwIDAQAB",
   "minimum_chrome_version": "116",
   "permissions": [
@@ -20,10 +20,27 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["media.js", "overlay.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["*://*.reddit.com/*"],
+      "js": ["media.js", "reddit.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "commands": {
     "download-page": {
       "suggested_key": { "default": "Alt+Shift+G" },
       "description": "Download this page's video with Grab"
+    },
+    "download-hovered": {
+      "suggested_key": { "default": "Alt+Shift+D" },
+      "description": "Download the picture or video under the mouse with Grab"
     }
   },
   "action": {
