@@ -11,7 +11,7 @@
 
 **Paste a link and the right engine takes it. If none can, a headless browser watches the page play.**
 
-A batch downloader for videos, image posts and files, with a command-line tool, a browser GUI, a native Mac app and a stream-catching browser extension. It does the jobs of Video DownloadHelper, JDownloader and image-downloader extensions.
+A batch downloader for videos, image posts and files, with a command-line tool, a browser GUI, a native Mac app and a stream-catching browser extension. It does the jobs of Video DownloadHelper, JDownloader and image-downloader extensions, on macOS and Windows 11 (the native app is Mac only).
 
 | What you paste | What handles it |
 |---|---|
@@ -44,6 +44,7 @@ How it gets speed:
 | **Images** | Reddit, X, Instagram, Imgur, Pixiv, DeviantArt, Flickr, Tumblr and boorus via gallery-dl |
 | **Files** | Direct files via aria2c, 16 connections per file (drops to 1 if the server refuses) |
 | **Last resort** | A page extractor and a headless Chromium-family browser for pages yt-dlp and gallery-dl don't know; DRM streams are refused |
+| **Pick** | A profile, subreddit, channel or playlist opens a thumbnail grid; only what you tick is downloaded (`grab --list` in the CLI) |
 | **Interfaces** | CLI, local browser GUI on `127.0.0.1:8765`, native Mac app, Windows 11 PowerShell setup and the Stream Catcher browser extension |
 <!-- /datasheet:figure -->
 

@@ -1,6 +1,6 @@
 [project]
 name = "grab"
-version = "1.0.0"
+version = "1.1.0"
 description = "Fast batch downloader for videos, image posts and files (yt-dlp + gallery-dl + aria2c) with CLI and browser GUI"
 requires-python = ">=3.10"
 dependencies = [
