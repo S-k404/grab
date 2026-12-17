@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { pickItems, mergeScans } from "../browser-extension/scan.js";
 import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, totalSize, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey,
          sniffable, sniffKind } from "../browser-extension/detect.js";
-import { followable, pageKey, crawlResults } from "../browser-extension/crawl.js";
+import { followable, pageKey, crawlResults, fileLike, cleanPart, dlPath, dlFolder, crawlSettings, longEnough } from "../browser-extension/crawl.js";
 import "../browser-extension/media.js";  // globalThis.grabMedia (a classic script: only its pure helpers run here)
 const { redditUrl, buttonOn, postFromLinks, siteOf: mediaSiteOf } = globalThis.grabMedia;
 
@@ -319,4 +319,40 @@ test("crawl: what one page sends to Grab", () => {
   assert.deepEqual(crawlResults({ page: "https://site.com/v", played: false }), []);
   // a page Grab knows (YouTube, X...) goes as its link, first
   assert.equal(crawlResults({ page: "https://x.com/a/status/1", videoPageUrl: "https://x.com/a/status/1" })[0].kind, "page");
+});
+
+test("crawl: browser downloads go in Grab's folder, named after the video when the link's name says nothing", () => {
+  assert.equal(dlFolder("grab", "example.com"), "grab/example.com");
+  assert.equal(dlFolder("", "example.com"), "Grab/example.com");       // Grab's folder isn't in Downloads
+  assert.equal(dlFolder("../x", "a.b"), "x/a.b");                        // never climbs out
+  assert.equal(dlPath("grab/example.com", "Sunset at the beach.mp4", "Page"), "grab/example.com/Sunset at the beach.mp4");
+  assert.equal(dlPath("grab/example.com", "a8f9c03e1b2c.mp4", "My Holiday Clip"), "grab/example.com/My Holiday Clip.mp4");
+  assert.equal(dlPath("grab/x", "download", "Title: one/two", "video/webm"), "grab/x/Title one two.webm");
+  assert.equal(dlPath("grab/x", "video", "", "video/mp4"), "grab/x/video.mp4");
+  assert.equal(cleanPart('a/b\\c:d*e?"f<g>h|i'), "a b c d e f g h i");
+  assert.ok(fileLike("https://cdn.x.com/v/clip.mp4?token=1") && !fileLike("https://x.com/watch?v=1") && !fileLike("nope"));
+});
+
+test("crawl: settings are kept to sane values", () => {
+  const o = crawlSettings({ depth: 99, maxPages: -3, scroll: "weird", videos: false, pictures: false, minSeconds: "30", bogus: 1 });
+  assert.equal(o.depth, 5);
+  assert.equal(o.maxPages, 1);
+  assert.equal(o.scroll, "normal");
+  assert.equal(o.videos, true);           // something has to be crawled
+  assert.equal(o.minSeconds, 30);
+  assert.equal(o.buttons, true);          // the site's Download button, the browser's own downloads and real clicks are on unless turned off
+  assert.equal(o.browser, true);
+  assert.equal(o.real, true);
+  assert.ok(!("bogus" in o));
+  assert.equal(crawlSettings({ scroll: "end" }, { scroll: "normal" }).scroll, "normal");  // later wins
+});
+
+test("crawl: videos shorter than you asked for are skipped, unknown lengths are kept", () => {
+  const d = new Map([["https://c/a.mp4", 8]]);
+  assert.equal(longEnough({ url: "https://c/a.mp4", kind: "video" }, 30, d), false);
+  assert.equal(longEnough({ url: "https://c/b.mp4", kind: "video" }, 30, d), true);
+  assert.equal(longEnough({ url: "https://c/s.m3u8", kind: "stream", duration: 600 }, 30), true);
+  assert.equal(longEnough({ url: "https://c/s.m3u8", kind: "stream", duration: 12 }, 30), false);
+  assert.equal(longEnough({ url: "https://c/p.jpg", kind: "image" }, 30, d), true);
+  assert.equal(longEnough({ url: "https://c/a.mp4", kind: "video" }, 0, d), true);
 });

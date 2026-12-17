@@ -297,35 +297,151 @@ ask({ type: "versions" }).then((v) => {
 }).catch(() => {});
 $("#reloadExt").onclick = () => chrome.runtime.reload();
 
-// crawl: play every video on this page (and the pages it links to, if you want) and send what it finds to Grab
+// crawl: click every video on this page (and its next pages, and the pages it links to, if you want), press the
+// site's Download button for it, and download what it finds
 const crawlHost = grabMedia.siteOf(page);
 $("#cHost").textContent = crawlHost || "this site";
-$("#cFollow").onchange = () => { $("#cOpts").hidden = !$("#cFollow").checked; };
-$("#cStart").disabled = !page.startsWith("http");
+const web = page.startsWith("http");
+const OPTS = { cVideos: "videos", cPics: "pictures", cButtons: "buttons", cNext: "next", cFollow: "follow", cBrowser: "browser", cReal: "real",
+               cReview: "review", cWindow: "window", cRecord: "record", cDepth: "depth", cMax: "maxPages", cScroll: "scroll", cMinSec: "minSeconds",
+               cMinPic: "minPicture", cRecMax: "recordMax" };
+function readOpts() {
+  const o = {};
+  for (const [id, k] of Object.entries(OPTS)) {
+    const el = $(`#${id}`);
+    o[k] = el.type === "checkbox" ? el.checked : el.localName === "select" && /^\d+$/.test(el.value) ? Number(el.value) : el.value;
+  }
+  return o;
+}
+function showOpts() {
+  $("#cOpts").hidden = !$("#cFollow").checked && !$("#cNext").checked;
+  $("#cDepthRow").hidden = !$("#cFollow").checked;
+}
+chrome.storage.local.get("crawlOptions").then(({ crawlOptions: o }) => {  // last time's choices
+  for (const [id, k] of Object.entries(OPTS)) {
+    if (o?.[k] === undefined) continue;
+    const el = $(`#${id}`);
+    if (el.type === "checkbox") el.checked = !!o[k];
+    else if ([...el.options].some((x) => x.value === String(o[k]))) el.value = String(o[k]);
+  }
+  showOpts();
+  document.body.dataset.crawlReady = "1";  // (the automated test waits for this before changing them)
+});
+for (const id of Object.keys(OPTS)) {
+  $(`#${id}`).addEventListener("change", () => { showOpts(); chrome.storage.local.set({ crawlOptions: readOpts() }); });
+}
+$("#cStart").disabled = !web;
+
 function showCrawl(c) {
   const mine = c && c.tabId === tab?.id;
   const running = !!c?.running;
   $("#cStart").hidden = running && mine;
-  $("#cStart").disabled = running || !page.startsWith("http");
+  $("#cStart").disabled = running || !web;
   $("#cStop").hidden = !running;
+  $("#cResume").hidden = running || !c?.resumable;
+  $("#cForget").hidden = running || !c?.resumable;
+  if (c?.resumable) $("#cResume").textContent = `Resume (${c.resumable.pages} page${c.resumable.pages === 1 ? "" : "s"} left)`;
+  $("#cReport").hidden = !c?.began;
+  if (c?.reviewing && !running) showReview();
   if (!c?.began) return;
-  const parts = [`${c.pages} page${c.pages === 1 ? "" : "s"}`, `${c.clicked} played`, `${c.sent} sent to Grab`];
-  $("#crawlState").textContent = running ? "running" : "";
+  const n = (k, one, many = one + "s") => `${k} ${k === 1 ? one : many}`;
+  const parts = [n(c.pages, "page"), `${c.clicked} played`];
+  if (c.buttons) parts.push(`${c.buttons} with the site's button`);
+  if (c.downloads) parts.push(`${c.downloads} downloading in Brave`);
+  if (c.sent) parts.push(`${c.sent} sent to Grab`);
+  if (c.recorded) parts.push(`${c.recorded} recorded`);
+  if (c.reviewed) parts.push(`${c.reviewed} to check`);
+  if (c.skipped) parts.push(`${c.skipped} too short`);
+  if (c.failed) parts.push(`${c.failed} failed`);
+  $("#crawlState").textContent = running ? (c.real ? "running · real clicks" : "running") : "";
   $("#cInfo").textContent = running
-    ? `${c.step}… ${parts.join(" · ")}${c.queued ? ` · ${c.queued} more pages waiting` : ""}${mine ? "" : " (in another tab)"}`
+    ? `${c.step}… ${parts.join(" · ")}${c.queued ? ` · ${c.queued} more pages waiting` : ""}${mine ? "" : " (in another tab)"}${c.warn ? `. ${c.warn}` : ""}`
     : `${c.step}. ${parts.join(" · ")}.${c.warn ? ` ${c.warn}` : ""}`;
 }
+async function refreshCrawl() { showCrawl(await ask({ type: "crawlStatus" })); }
 $("#cStart").onclick = async () => {
-  if (!$("#cVideos").checked && !$("#cPics").checked) { $("#cInfo").textContent = "Tick Videos, Pictures or both."; return; }
+  const o = readOpts();
+  if (!o.videos && !o.pictures) { $("#cInfo").textContent = "Tick Videos, Pictures or both."; return; }
   $("#cStart").disabled = true;
-  const r = await ask({ type: "crawlStart", tabId: tab.id, follow: $("#cFollow").checked, depth: Number($("#cDepth").value),
-                        maxPages: Number($("#cMax").value), videos: $("#cVideos").checked, pictures: $("#cPics").checked });
+  const r = await ask({ type: "crawlStart", tabId: tab.id, ...o });
   if (!r?.ok) {
     $("#cInfo").textContent = r?.error || "Couldn't start";
     $("#cStart").disabled = false;
   }
-  showCrawl(await ask({ type: "crawlStatus" }));
+  refreshCrawl();
 };
 $("#cStop").onclick = () => ask({ type: "crawlStop" });
-ask({ type: "crawlStatus" }).then(showCrawl);
-chrome.storage.onChanged.addListener((changes, area) => { if (area === "session" && changes.crawl) showCrawl(changes.crawl.newValue); });
+$("#cResume").onclick = async () => {
+  $("#cResume").disabled = true;
+  const r = await ask({ type: "crawlResume", tabId: tab.id });
+  $("#cResume").disabled = false;
+  if (!r?.ok) $("#cInfo").textContent = r?.error || "Couldn't resume";
+  refreshCrawl();
+};
+$("#cForget").onclick = async () => { await ask({ type: "crawlForget" }); refreshCrawl(); };
+$("#cReport").onclick = () => chrome.tabs.create({ url: chrome.runtime.getURL("report.html") });
+refreshCrawl();
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "session" && changes.crawl) refreshCrawl();
+  if (area === "session" && changes.recording) showRecording(changes.recording.newValue);
+});
+
+// the list to check before downloading ("Show me the list before anything downloads")
+let review = [];
+async function showReview() {
+  const { crawlReview } = await chrome.storage.local.get("crawlReview");
+  review = crawlReview?.items || [];
+  $("#review").hidden = !review.length;
+  if (!review.length) return;
+  let lastPage = "";
+  $("#rvList").innerHTML = review.map((i, n) => {
+    const head = i.page !== lastPage ? `<div class="page">${esc(i.title || i.page)}</div>` : "";
+    lastPage = i.page;
+    let name = i.name || "";
+    try { name ||= decodeURIComponent(new URL(i.url).pathname.split("/").pop()) || new URL(i.url).hostname; } catch { name ||= i.url; }
+    return `${head}<label title="${esc(i.url)}"><input type="checkbox" data-rv="${n}" checked><span class="k">${esc(i.kind)}</span><span class="u">${esc(name)}</span></label>`;
+  }).join("");
+  countReview();
+}
+function countReview() {
+  const n = $("#rvList").querySelectorAll("input:checked").length;
+  $("#rvHead").textContent = `${review.length} found · ${n} ticked`;
+  $("#rvGo").textContent = n ? `Download ${n}` : "Download";
+  $("#rvGo").disabled = !n;
+}
+$("#rvList").onchange = countReview;
+$("#rvAll").onclick = () => { $("#rvList").querySelectorAll("input").forEach((x) => { x.checked = true; }); countReview(); };
+$("#rvNone").onclick = () => { $("#rvList").querySelectorAll("input").forEach((x) => { x.checked = false; }); countReview(); };
+$("#rvGo").onclick = async () => {
+  const urls = [...$("#rvList").querySelectorAll("input:checked")].map((x) => review[Number(x.dataset.rv)].url);
+  $("#rvGo").disabled = true;
+  $("#rvGo").textContent = "Downloading…";
+  const r = await ask({ type: "crawlSendReview", urls });
+  if (r?.ok) {
+    $("#review").hidden = true;
+    $("#cInfo").textContent = `Downloading ${r.browser} in Brave, ${r.grab} sent to Grab.${r.error ? ` Some weren't sent: ${r.error}` : ""}`;
+  } else {
+    $("#rvGo").disabled = false;
+    countReview();
+    showError(r?.error || "Couldn't download them");
+  }
+};
+$("#rvDrop").onclick = async () => { await ask({ type: "crawlDiscard" }); $("#review").hidden = true; };
+showReview();
+
+// "Record this video": for players that never load a file or a stream that can be downloaded
+function showRecording(r) {
+  const now = r && r.tabId === tab?.id;
+  const on = now && r.began && !r.ended;
+  $("#recBtn").disabled = !web || !!on;
+  $("#recStop").hidden = !on;
+  $("#recInfo").textContent = !now ? "" : on ? "Recording while it plays…"
+    : r.ok ? `Recorded ${Math.round((r.seconds || 0) / 60)} min: saved in Grab's folder.` : r.error ? `Couldn't record: ${r.error}` : "";
+}
+$("#recBtn").disabled = !web;
+$("#recBtn").onclick = () => {
+  $("#recInfo").textContent = "Starting…";
+  ask({ type: "recordTab", tabId: tab.id }).then((r) => { if (!r?.ok) $("#recInfo").textContent = `Couldn't record: ${r?.error || "error"}`; });
+};
+$("#recStop").onclick = () => ask({ type: "recordStop" });
+chrome.storage.session.get("recording").then(({ recording }) => showRecording(recording));

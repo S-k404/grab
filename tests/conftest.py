@@ -113,6 +113,10 @@ def media(tmp_path_factory) -> Path:
     _ffmpeg("-f", "lavfi", "-i", "testsrc=size=320x240:rate=15", "-f", "lavfi", "-i", "sine=frequency=800", "-t", "2",
             "-c:v", "libx265", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-tag:v", "hvc1", "-c:a", "aac", "-shortest",
             str(root / "files/hevc_hvc1.mp4"))
+    # what a MediaSource player is fed: fragmented MP4 (H.264 baseline + AAC), 4 seconds
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=size=640x360:rate=25", "-f", "lavfi", "-i", "sine=frequency=900", "-t", "4",
+            "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+            "-c:a", "aac", "-shortest", "-movflags", "frag_keyframe+empty_moov+default_base_moof", str(root / "files/frag.mp4"))
     (root / "files/hls/master.m3u8").write_text(
         "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\nindex.m3u8\n")
     (root / "files/tiny-preview.mp4").write_bytes((root / "files/clip.mp4").read_bytes()[:100_000])
@@ -255,6 +259,109 @@ document.querySelector(".play-button").addEventListener("click", () => {
   v.src = "/files/vp9.webm"; v.play().catch(() => {});
 });
 </script></body></html>""")
+    # for the crawl's "press the site's own Download button": players and buttons that only answer real
+    # (trusted) clicks, a download that needs the page's cookie and the page as Referer (a normal browser download),
+    # a Download menu of qualities, a "Download our app" button it must leave alone, a "Load more" button, a next
+    # page, and a Download link that gives an empty file
+    feed_js = """<script>
+document.cookie = "session=dl1; path=/";
+function post(box) {
+  box.addEventListener("click", (e) => {
+    if (!e.isTrusted) return;
+    box.dataset.clicks = String(Number(box.dataset.clicks || 0) + 1);
+    if (box.dataset.clicks === "1") { box.innerHTML = "<span>Player ready: click to play</span>"; return; }
+    if (box.dataset.clicks !== "2") return;
+    const v = document.createElement("video");
+    v.muted = true; v.playsInline = true; v.src = "/files/clip.mp4";
+    box.replaceChildren(v);
+    v.play().catch(() => {});
+    const id = box.dataset.id, bar = box.parentElement.querySelector(".bar");
+    if (box.dataset.menu) {
+      bar.innerHTML = '<button class="dl-toggle">Download ▾</button>';
+      bar.firstChild.addEventListener("click", (ev) => {
+        if (!ev.isTrusted) return;
+        bar.innerHTML += '<div class="menu"><a href="/sitedl/' + id + '-720">720p</a> <a href="/sitedl/' + id + '-1080">1080p</a></div>';
+      });
+    } else {
+      bar.innerHTML = '<button class="download">Download</button>';
+      bar.firstChild.addEventListener("click", (ev) => {
+        if (!ev.isTrusted) return;
+        const a = document.createElement("a");
+        a.href = "/sitedl/" + id; a.download = ""; document.body.append(a); a.click(); a.remove();
+      });
+    }
+  });
+}
+document.querySelectorAll(".video-player").forEach(post);
+const more = document.querySelector("#loadmore");
+if (more) more.addEventListener("click", () => {
+  more.insertAdjacentHTML("beforebegin", '<div class="post"><div class="video-player" data-id="4"><span>Video four</span></div><div class="bar"></div></div>');
+  post(more.previousElementSibling.querySelector(".video-player"));
+  more.remove();
+});
+</script>"""
+    feed_css = """<style>body { margin: 0; padding: 16px; font: 14px sans-serif; }
+.post { margin-bottom: 500px; } .video-player { width: 480px; height: 270px; background: #223; color: #fff; display: grid; place-items: center; }
+.video-player video, .post > video { width: 480px; height: 270px; } .bar { height: 40px; padding: 6px 0; }</style>"""
+    (root / "dl.html").write_text(f"""<!doctype html><html><head><title>Download Feed</title>{feed_css}</head><body>
+<button class="app-btn" onclick="location.href='/app-trap'">Download our app</button>
+<div class="post"><div class="video-player" data-id="1"><span>Video one</span></div><div class="bar"></div></div>
+<div class="post"><div class="video-player" data-id="2"><span>Video two</span></div><div class="bar"></div></div>
+<div class="post"><div class="video-player" data-id="3" data-menu="1"><span>Video three</span></div><div class="bar"></div></div>
+<nav><a rel="next" href="/dl2.html">Next ›</a></nav>
+{feed_js}</body></html>""")
+    (root / "dl2.html").write_text(f"""<!doctype html><html><head><title>Download Feed 2</title>{feed_css}</head><body>
+<div class="post"><video src="/files/ep1.mp4" muted playsinline preload="metadata"></video><div class="bar"><a href="/empty/blank.mp4" download>Download</a></div></div>
+<button id="loadmore">Load more</button>
+{feed_js}</body></html>""")
+    # a player embedded from another site (localhost vs 127.0.0.1): the real clicks have to land inside its frame
+    (root / "framed.html").write_text("""<!doctype html><html><head><title>Framed Player</title></head><body style="margin:0">
+<div style="height: 900px; padding: 16px">Scroll down for the video</div>
+<iframe id="f" width="640" height="420" style="border: 6px solid #444; margin-left: 40px"></iframe>
+<script>document.getElementById("f").src = location.protocol + "//localhost:" + location.port + "/dlframe.html";</script>
+</body></html>""")
+    (root / "dlframe.html").write_text(f"""<!doctype html><html><head><title>Embedded</title>{feed_css}</head><body>
+<div class="post"><div class="video-player" data-id="9"><span>Embedded video</span></div><div class="bar"></div></div>
+{feed_js.replace('"/sitedl/"', '"/framedl/"')}</body></html>""")
+    # an endless feed: tall posts, a new one each time you reach the end, so only "scroll to the very end" gets the
+    # last; long videos (12 s) at the top and bottom, 2-second ones between (for "skip videos shorter than")
+    (root / "endless.html").write_text("""<!doctype html><html><head><title>Endless Feed</title><style>
+body { margin: 0; padding: 16px; } .post { height: 1500px; } video { width: 400px; height: 225px; }</style></head><body>
+<div id="feed"></div><script>
+let n = 0;
+function add() {
+  n++;
+  const src = n === 1 || n === 12 ? "/files/clip.mp4?n=" + n : "/files/ep" + (1 + n % 4) + ".mp4?n=" + n;
+  document.querySelector("#feed").insertAdjacentHTML("beforeend", '<div class="post"><video muted playsinline preload="none" src="' + src + '"></video></div>');
+}
+add(); add();
+addEventListener("scroll", () => {
+  if (n < 12 && innerHeight + scrollY >= document.documentElement.scrollHeight - 20) setTimeout(add, 200);
+});
+</script></body></html>""")
+    # a player that makes its own video from pieces it fetches (MediaSource): no file or playlist to download, so
+    # only recording it works
+    (root / "mse.html").write_text("""<!doctype html><html><head><title>MSE Player</title><style>
+body { margin: 0; padding: 16px; } .video-player { width: 480px; height: 270px; background: #000; color: #fff; display: grid; place-items: center; }
+video { width: 480px; height: 270px; }</style></head><body>
+<div class="video-player"><span>Play</span></div><script>
+document.querySelector(".video-player").addEventListener("click", function start() {
+  const box = document.querySelector(".video-player");
+  box.removeEventListener("click", start);
+  const v = document.createElement("video");
+  v.muted = true; v.playsInline = true;
+  const ms = new MediaSource();
+  v.src = URL.createObjectURL(ms);
+  box.replaceChildren(v);
+  ms.addEventListener("sourceopen", async () => {
+    const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E, mp4a.40.2"');
+    const data = await (await fetch("/mse/piece")).arrayBuffer();
+    sb.addEventListener("updateend", () => { if (ms.readyState === "open") ms.endOfStream(); }, { once: true });
+    sb.appendBuffer(data);
+  });
+  v.play().catch(() => {});
+});
+</script></body></html>""")
     # players that fetch through the page's own service worker (those requests belong to no tab), and one whose
     # playlist link names the .m3u8 only in its query
     (root / "sw.js").write_text("""self.addEventListener("install", () => self.skipWaiting());
@@ -319,6 +426,47 @@ class _Site(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+        if path.startswith("/sitedl/"):  # the site's own Download button: only for the page's visitor, as the browser asks
+            host = self.headers.get("Host")
+            ok = "session=dl1" in (self.headers.get("Cookie") or "") and (self.headers.get("Referer") or "").startswith(f"http://{host}/dl")
+            name = path[len("/sitedl/"):]
+            body = (self.root / "files" / "clip.mp4").read_bytes() if ok else b""
+            self.send_response(200 if ok else 403)
+            if ok:
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Disposition", f'attachment; filename="Video {name}.mp4"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+            return
+        if path == "/mse/piece":  # bytes for a MediaSource player: no name, no type that says video
+            body = (self.root / "files" / "frag.mp4").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+            return
+        if path.startswith("/framedl/"):  # the embedded player's download: only from inside its own frame
+            ok = (self.headers.get("Referer") or "").startswith(f"http://localhost:{self.server.server_address[1]}/dlframe")
+            body = (self.root / "files" / "clip.mp4").read_bytes() if ok else b""
+            self.send_response(200 if ok else 403)
+            if ok:
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Disposition", f'attachment; filename="Framed {path.rsplit("/", 1)[-1]}.mp4"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+            return
+        if path.startswith("/empty/"):  # answers "here's your video" with nothing in it
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path.startswith("/cookie-protected/"):
             if "session=ok123" not in (self.headers.get("Cookie") or ""):
                 self.send_response(403)

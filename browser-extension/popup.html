@@ -56,16 +56,41 @@
       <label class="sw"><input type="checkbox" id="cVideos" checked> Videos</label>
       <label class="sw"><input type="checkbox" id="cPics"> Pictures</label>
     </div>
+    <label class="sw"><input type="checkbox" id="cButtons" checked> <span>Press the site's own <b>Download</b> button for each video</span></label>
+    <label class="sw"><input type="checkbox" id="cNext"> <span>Also go through its next pages (Next ›, page 2…)</span></label>
     <label class="sw"><input type="checkbox" id="cFollow"> <span>Also open the pages it links to on <b id="cHost">this site</b></span></label>
     <div class="row" id="cOpts" hidden>
-      <label>Links deep <select id="cDepth"><option>1</option><option selected>2</option><option>3</option></select></label>
-      <label>Up to <select id="cMax"><option>10</option><option selected>30</option><option>100</option><option>300</option></select> pages</label>
+      <label id="cDepthRow">Links deep <select id="cDepth"><option>1</option><option selected>2</option><option>3</option></select></label>
+      <label>Up to <select id="cMax"><option>10</option><option selected>30</option><option>100</option><option>300</option><option>1000</option></select> pages</label>
     </div>
+    <details id="cMore">
+      <summary>More options</summary>
+      <label class="sw"><input type="checkbox" id="cBrowser" checked> <span>Download files with Brave itself, like a normal download (streams still go to Grab)</span></label>
+      <label class="sw"><input type="checkbox" id="cReal" checked> <span>Real clicks: work on sites that ignore page clicks (Brave shows a “debugging” bar while it runs)</span></label>
+      <label>Scroll <select id="cScroll"><option value="normal" selected>a long way (25 screens)</option><option value="end">to the very end</option></select></label>
+      <label>Skip videos shorter than <select id="cMinSec"><option value="0" selected>nothing (keep all)</option><option value="10">10 seconds</option><option value="30">30 seconds</option><option value="60">1 minute</option><option value="180">3 minutes</option></select></label>
+      <label>Pictures at least <select id="cMinPic"><option value="200">200 px</option><option value="300" selected>300 px</option><option value="500">500 px</option><option value="1000">1000 px</option></select></label>
+      <label class="sw"><input type="checkbox" id="cReview"> <span>Show me the list before anything downloads</span></label>
+      <label class="sw"><input type="checkbox" id="cWindow"> <span>Crawl in a new window, so you can keep browsing (keep it visible)</span></label>
+      <label class="sw"><input type="checkbox" id="cRecord"> <span>Record videos it finds no link for, while they play, up to
+        <select id="cRecMax"><option value="120">2 min</option><option value="300" selected>5 min</option><option value="900">15 min</option><option value="3600">1 hour</option></select> each</span></label>
+    </details>
     <div class="row">
       <button id="cStart" class="btn">Crawl and download</button>
       <button id="cStop" class="btn secondary" hidden>Stop</button>
+      <button id="cResume" class="btn" hidden>Resume</button>
+      <button id="cForget" class="link" hidden>Forget it</button>
     </div>
-    <div class="psub" id="cInfo">Plays every video on the page (clicking it, and again if it only opens the player) to catch its link, then sends it to Grab. Keep the tab in front while it runs.</div>
+    <div class="psub" id="cInfo">Clicks every video on the page (again if the first click only opens the player), presses the site's Download button for it, and downloads it like a normal download. Keep the tab in front while it runs. Alt+Shift+C starts or stops it too.</div>
+    <div class="psub"><button id="cReport" class="link" hidden>See what each page gave</button></div>
+    <div id="review" hidden>
+      <div class="shead"><span id="rvHead"></span><span><button id="rvAll" class="link">All</button> <button id="rvNone" class="link">None</button></span></div>
+      <div id="rvList" class="rvlist"></div>
+      <div class="row">
+        <button id="rvGo" class="btn">Download</button>
+        <button id="rvDrop" class="link">Throw the list away</button>
+      </div>
+    </div>
   </section>
 
   <section class="auto main">
@@ -83,6 +108,11 @@
   <section class="main">
     <div class="shead"><span id="listHead">Streams found on this page</span><button id="clear" class="link" hidden>Clear</button></div>
     <div id="list"></div>
+    <div class="row rec">
+      <button id="recBtn" class="btn secondary" title="For players that never load a file or a stream you can download: records it while it plays, then Grab saves it">Record this video</button>
+      <button id="recStop" class="link" hidden>Stop recording</button>
+      <span class="psub" id="recInfo"></span>
+    </div>
     <div id="more" hidden>
       <button id="showAll" class="link"></button>
       <div id="otherList" hidden></div>

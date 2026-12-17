@@ -60,12 +60,15 @@ class CDP:
         from websockets.sync.client import connect
         self.ws = connect(ws_url, max_size=50 * 2**20, open_timeout=10).__enter__()
         self.n = 0
+        self.events = []
 
     def call(self, method, **params):
         self.n += 1
         self.ws.send(json.dumps({"id": self.n, "method": method, "params": params}))
         while True:
             msg = json.loads(self.ws.recv(timeout=30))
+            if "method" in msg:
+                self.events.append(msg)
             if msg.get("id") == self.n:
                 if "error" in msg:
                     raise RuntimeError(msg["error"])
@@ -110,10 +113,19 @@ def grab_server(tmp_path):
 @contextlib.contextmanager
 def _running_browser(tmp_path, *extra):
     exe, dbg = _browser(), _free_port()
+    # whatever the browser downloads lands here, never in your Downloads folder
+    prefs = tmp_path / "profile" / "Default" / "Preferences"
+    if not prefs.exists():
+        prefs.parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "downloads").mkdir(exist_ok=True)
+        prefs.write_text(json.dumps({"download": {"default_directory": str(tmp_path / "downloads"), "prompt_for_download": False,
+                                                  "directory_upgrade": True}, "savefile": {"default_directory": str(tmp_path / "downloads")}}))
     proc = subprocess.Popen([exe, "--headless=new", f"--remote-debugging-port={dbg}", f"--user-data-dir={tmp_path / 'profile'}",
                              f"--load-extension={EXT_DIR}", f"--disable-extensions-except={EXT_DIR}",
                              "--no-first-run", "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required",
-                             *extra, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             *extra, *(["--enable-logging=stderr", "--v=0"] if os.environ.get("GRAB_BROWSER_LOG") else []), "about:blank"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=open(os.environ["GRAB_BROWSER_LOG"], "w") if os.environ.get("GRAB_BROWSER_LOG") else subprocess.DEVNULL)
     try:
         _wait(lambda: _try_targets(dbg), 20, "browser to start")
         sw = _wait(lambda: next((t for t in _targets(dbg) if t["type"] == "service_worker" and EXT_ID in t["url"]), None),
@@ -465,6 +477,9 @@ def test_crawl_plays_every_video_and_sends_them(site, browser, grab_server, tmp_
     popup = b.call("Target.createTarget", url=f"chrome-extension://{EXT_ID}/popup.html?tab={tab_id}", newWindow=True)["targetId"]
     pc = CDP(_wait(lambda: next((t for t in _targets(dbg) if t["id"] == popup), None), 10, "popup")["webSocketDebuggerUrl"])
     _wait(lambda: pc.js("document.querySelector('#cHost')?.textContent") == "127.0.0.1", 10, "the popup to set itself up")
+    _wait(lambda: pc.js("document.body?.dataset.crawlReady") == "1", 10, "the crawl settings to load")
+    pc.js("document.querySelector('#cBrowser').click()")  # this one checks what Grab gets: plain files go to Grab too
+    assert not pc.js("document.querySelector('#cBrowser').checked")
     pc.js("document.querySelector('#cFollow').click()")
     assert not pc.js("document.querySelector('#cOpts').hidden")
     pc.js("document.querySelector('#cDepth').value = '1'; document.querySelector('#cMax').value = '10'")
@@ -502,6 +517,229 @@ def test_crawl_plays_every_video_and_sends_them(site, browser, grab_server, tmp_
     info = _wait(lambda: (lambda t: t if t.startswith("Done") else None)(pc.js("document.querySelector('#cInfo')?.textContent || ''")), 10, "crawl status")
     assert "3 pages" in info and "sent to Grab" in info
     for c in (pc, b, sw):
+        c.close()
+
+
+def test_crawl_presses_each_videos_download_button_like_a_person(site, browser, grab_server, tmp_path):
+    """The crawl as on a site where you click a video, then its Download button: the players and buttons only
+    answer real clicks, the download needs the page's cookie and the page as Referer (so only a normal browser
+    download gets it), one Download opens a menu of qualities, "Download our app" is left alone, a "Load more"
+    button and the next page are gone through, and a Download link that gives an empty file is reported, not kept."""
+    from conftest import SITE_HITS
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    sw.call("Runtime.enable")
+    sw.call("Inspector.enable")
+    with urllib.request.urlopen(f"http://127.0.0.1:{dbg}/json/version") as r:
+        b = CDP(json.load(r)["webSocketDebuggerUrl"])
+    page_url = f"{site}/dl.html"
+    b.call("Target.createTarget", url=page_url)
+    tab_id = _wait(lambda: sw.js(f"chrome.tabs.query({{}}).then(ts => (ts.find(t => t.url === '{page_url}' && t.status === 'complete') || {{}}).id)"),
+                   20, "the feed to load")
+    SITE_HITS.clear()
+
+    popup = b.call("Target.createTarget", url=f"chrome-extension://{EXT_ID}/popup.html?tab={tab_id}", newWindow=True)["targetId"]
+    pc = CDP(_wait(lambda: next((t for t in _targets(dbg) if t["id"] == popup), None), 10, "popup")["webSocketDebuggerUrl"])
+    _wait(lambda: pc.js("document.body?.dataset.crawlReady") == "1", 10, "the crawl settings to load")
+    # the defaults: the site's Download button, the browser's own downloads, real clicks
+    assert pc.js("['#cButtons', '#cBrowser', '#cReal'].every(s => document.querySelector(s).checked)")
+    pc.js("document.querySelector('#cNext').click()")
+    assert not pc.js("document.querySelector('#cOpts').hidden")
+    pc.js("document.querySelector('#cStart').click()")
+    _wait(lambda: pc.js("!document.querySelector('#cStop').hidden"), 10, "the crawl to start")
+    pc.close()
+    b.call("Target.closeTarget", targetId=popup)
+
+    try:
+        status = _wait(lambda: (lambda c: c if c and not c.get("running") else None)(sw.js("grabCatcher.crawlStatus()")),
+                       240, "the crawl to finish")
+    except TimeoutError:
+        diag = b.call("Target.createTarget", url=f"chrome-extension://{EXT_ID}/report.html")["targetId"]
+        dc = CDP(_wait(lambda: next((t for t in _targets(dbg) if t["id"] == diag), None), 10, "report")["webSocketDebuggerUrl"])
+        time.sleep(1)
+        last = dc.js("Promise.all([chrome.storage.session.get('crawl'), chrome.storage.local.get('crawlLog')]).then(JSON.stringify)")
+        raise AssertionError(("DIAG", last, [e for e in sw.events if e["method"] != "Runtime.executionContextCreated"][-15:], sw_target["id"], [(t["id"], t["type"], t["url"][:60]) for t in _targets(dbg)]))
+    assert status["step"] == "Done", status
+    assert status["pages"] == 2, status                                   # the feed and its next page
+    assert status["buttons"] >= 4, (status, sorted(set(SITE_HITS)))       # videos 1-3, and video four behind "Load more"
+    assert "/app-trap" not in SITE_HITS                                   # "Download our app" was never pressed
+    assert {"/sitedl/1", "/sitedl/2", "/sitedl/3-1080", "/sitedl/4"} <= set(SITE_HITS), sorted(set(SITE_HITS))
+    assert "/sitedl/3-720" not in SITE_HITS                               # the best quality, not every one
+
+    folder = tmp_path / "downloads" / "Grab" / "127.0.0.1"
+    def saved():
+        names = {f.name for f in folder.glob("*")} if folder.is_dir() else set()
+        return names if {"Video 1.mp4", "Video 2.mp4", "Video 3-1080.mp4", "Video 4.mp4"} <= names else None
+    try:
+        names = _wait(saved, 30, "the browser to save the four videos")
+    except AssertionError:
+        dls = sw.js("chrome.downloads.search({}).then(ds => ds.map(d => [d.url, d.state, d.error, d.filename, d.bytesReceived]))")
+        raise AssertionError((dls, sw.js("chrome.storage.local.get('crawlLog').then(r => r.crawlLog)")))
+    assert not any(n.endswith((".crdownload", ".part")) for n in names), names
+    for n in ("Video 1.mp4", "Video 2.mp4", "Video 3-1080.mp4", "Video 4.mp4"):
+        assert (folder / n).stat().st_size > 1000 and duration(folder / n) > 1, n   # real videos, not error pages
+    assert not any("blank" in n for n in names), names                    # the empty file wasn't kept...
+    log = _wait(lambda: (lambda l: l if l and any(p.get("failed") for p in l["pages"]) else None)(
+        sw.js("chrome.storage.local.get('crawlLog').then(r => r.crawlLog)")), 20, "the empty download to be reported")
+    fails = [f for p in log["pages"] for f in p.get("failed", [])]
+    assert any("/empty/blank.mp4" in f["url"] and "empty" in f["why"] for f in fails), fails   # ...and the report says why
+    assert not sw.js("grabCatcher.dbg.on")                                 # the debugger is let go of at the end
+    for c in (b, sw):
+        c.close()
+
+
+def _open_tab(dbg, sw, url):
+    with urllib.request.urlopen(f"http://127.0.0.1:{dbg}/json/version") as r:
+        b = CDP(json.load(r)["webSocketDebuggerUrl"])
+    b.call("Target.createTarget", url=url)
+    tab_id = _wait(lambda: sw.js(f"chrome.tabs.query({{}}).then(ts => (ts.find(t => t.url === {json.dumps(url)} && t.status === 'complete') || {{}}).id)"),
+                   20, f"{url} to load")
+    return b, tab_id
+
+
+def _crawl_done(sw, timeout=240):
+    return _wait(lambda: (lambda c: c if c and not c.get("running") else None)(sw.js("grabCatcher.crawlStatus()")), timeout, "the crawl to finish")
+
+
+def test_crawl_scrolls_an_endless_feed_to_the_end_and_skips_short_videos(site, browser, grab_server, tmp_path):
+    """"Scroll to the very end" goes through a feed that grows a post each time you reach its end, far past what
+    a normal scroll reaches; "skip videos shorter than 10 seconds" downloads only the two long ones."""
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    b, tab_id = _open_tab(dbg, sw, f"{site}/endless.html")
+    r = sw.js(f"grabCatcher.crawlStart({{tabId: {tab_id}, scroll: 'end', minSeconds: 10, buttons: false, real: false}})")
+    assert r["ok"], r
+    status = _crawl_done(sw, 400)
+    assert status["step"] == "Done", status
+    assert status["clicked"] >= 12, status                               # all twelve posts, the last only at the very end
+    assert status["skipped"] >= 8, status                                # the 2-second ones
+    folder = tmp_path / "downloads" / "Grab" / "127.0.0.1"
+    names = _wait(lambda: (lambda n: n if len(n) >= 2 and not any(x.endswith(".crdownload") for x in n) else None)(
+        sorted(f.name for f in folder.glob("*")) if folder.is_dir() else []), 30, "the two long videos")
+    assert len(names) == 2 and all(n.startswith("clip") for n in names), names
+    assert all(duration(folder / n) > 10 for n in names), names
+    for c in (b, sw):
+        c.close()
+
+
+def test_crawl_review_list_then_download_and_the_report(site, browser, grab_server, tmp_path):
+    """"Show me the list first": nothing downloads until you say so; then the ticked ones download, and the
+    report page shows what each page gave."""
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    b, tab_id = _open_tab(dbg, sw, f"{site}/dl.html")
+    assert sw.js(f"grabCatcher.crawlStart({{tabId: {tab_id}, review: true}})")["ok"]
+    status = _crawl_done(sw)
+    assert status["step"] == "Done" and status["reviewed"] >= 1 and status["reviewing"] >= 1, status
+    assert status["downloads"] == 0 and status["sent"] == 0, status      # nothing downloaded yet
+    review = sw.js("chrome.storage.local.get('crawlReview').then(r => r.crawlReview.items)")
+    assert any(i["url"].endswith("/files/clip.mp4") and i["how"] == "browser" for i in review), review
+    folder = tmp_path / "downloads" / "Grab" / "127.0.0.1"
+    assert not folder.exists() or not any(folder.iterdir())
+
+    # the popup shows the list, all ticked
+    popup = b.call("Target.createTarget", url=f"chrome-extension://{EXT_ID}/popup.html?tab={tab_id}", newWindow=True)["targetId"]
+    pc = CDP(_wait(lambda: next((t for t in _targets(dbg) if t["id"] == popup), None), 10, "popup")["webSocketDebuggerUrl"])
+    _wait(lambda: pc.js("!!document.querySelector('#review') && !document.querySelector('#review').hidden"), 10, "the review list")
+    assert pc.js("document.querySelectorAll('#rvList input:checked').length") == len(review)
+    pc.js("document.querySelector('#rvGo').click()")
+    _wait(lambda: pc.js("document.querySelector('#review').hidden"), 20, "the list to be downloaded")
+    _wait(lambda: folder.is_dir() and any(f.suffix == ".mp4" for f in folder.iterdir()), 30, "the ticked video")
+    assert sw.js("chrome.storage.local.get('crawlReview').then(r => r.crawlReview || null)") is None
+    pc.close()
+
+    # the report
+    rep = b.call("Target.createTarget", url=f"chrome-extension://{EXT_ID}/report.html")["targetId"]
+    rc = CDP(_wait(lambda: next((t for t in _targets(dbg) if t["id"] == rep), None), 10, "report")["webSocketDebuggerUrl"])
+    text = _wait(lambda: (lambda t: t if "Download Feed" in t else None)(rc.js("document.body?.innerText || ''")), 10, "the report")
+    assert "Played" in text and "Pages" in text
+    for c in (rc, b, sw):
+        c.close()
+
+
+def test_crawl_from_the_hotkey_in_its_own_window_stops_and_resumes(site, browser, grab_server, tmp_path):
+    """Alt+Shift+C (and the right-click item) start a crawl with your last settings and stop it again; a stopped
+    crawl resumes where it stopped, here in a window of its own that closes when it's done."""
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    command = sw.js("chrome.commands.getAll().then(cs => cs.find(c => c.name === 'crawl-page'))")
+    assert command and sw.js("chrome.runtime.getManifest().commands['crawl-page'].suggested_key.default") == "Alt+Shift+C"
+    b, tab_id = _open_tab(dbg, sw, f"{site}/dl.html")
+    sw.js("chrome.storage.local.set({crawlOptions: {next: true, window: true}})")
+    windows = sw.js("chrome.windows.getAll().then(ws => ws.length)")
+    sw.js(f"chrome.tabs.get({tab_id}).then(t => grabCatcher.crawlToggle(t))")
+    try:
+        status = _wait(lambda: (lambda c: c if c.get("running") and c.get("clicked", 0) >= 1 else None)(sw.js("grabCatcher.crawlStatus()")), 60, "it to start")
+    except AssertionError:
+        raise AssertionError(("DIAG", sw.js("grabCatcher.crawlStatus()")))
+    assert status["tabId"] != tab_id and status["windowId"], status       # in a new window
+    assert sw.js("chrome.windows.getAll().then(ws => ws.length)") == windows + 1
+    sw.js(f"chrome.tabs.get({tab_id}).then(t => grabCatcher.crawlToggle(t))")  # again: stop
+    status = _crawl_done(sw, 60)
+    assert status["step"] == "Stopped" and status["resumable"] and status["resumable"]["pages"] >= 1, status
+
+    assert sw.js(f"grabCatcher.crawlStart({{tabId: {tab_id}, resume: true}})")["ok"]
+    status = _crawl_done(sw)
+    assert status["step"] == "Done" and status["pages"] == 2, status      # the feed again (it was cut short), then page 2
+    assert not sw.js("grabCatcher.crawlStatus()")["resumable"]
+    folder = tmp_path / "downloads" / "Grab" / "127.0.0.1"
+    want = {"Video 1.mp4", "Video 2.mp4", "Video 3-1080.mp4", "Video 4.mp4"}
+    _wait(lambda: folder.is_dir() and want <= {f.name for f in folder.iterdir()}, 30, "all four videos")
+    _wait(lambda: sw.js("chrome.windows.getAll().then(ws => ws.length)") == windows, 10, "its window to close")
+    for c in (b, sw):
+        c.close()
+
+
+def test_videos_with_no_link_are_recorded(site, browser, grab_server, tmp_path):
+    """A player that makes its video from pieces it fetches itself has nothing to download: the crawl (when asked)
+    and the popup's "Record this video" record it while it plays, and Grab saves the recording."""
+    dbg, sw_target = browser
+    grab_port, out = grab_server
+    sw = _connect(sw_target, grab_port)
+    b, tab_id = _open_tab(dbg, sw, f"{site}/mse.html")
+    assert sw.js(f"grabCatcher.crawlStart({{tabId: {tab_id}, record: true, recordMax: 30}})")["ok"]
+    status = _crawl_done(sw, 120)
+    assert status["step"] == "Done" and status["recorded"] == 1, (sw.js("JSON.stringify(grabCatcher.crawl.log)"))
+    try:
+        rec = _wait(lambda: next(iter((out / "127.0.0.1").glob("*(recorded).webm")), None) if (out / "127.0.0.1").is_dir() else None, 10, "the recording")
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(rec)],
+                               capture_output=True, text=True).stdout.split()
+        assert "video" in probe and "audio" in probe, probe             # a real video, with its sound
+    except AssertionError:
+        raise AssertionError(("DIAG", status, sorted(str(f) for f in out.parent.rglob("*recorded*")), sw.js("grabCatcher.crawl.log")))
+    assert rec.name == "MSE Player (recorded).webm" and rec.stat().st_size > 20_000, (rec, rec.stat().st_size)
+
+    # the popup's button, on the same page (playing again)
+    sw.js(f"chrome.scripting.executeScript({{target: {{tabId: {tab_id}}}, func: () => {{ location.reload(); }}}})")
+    time.sleep(2)
+    sw.js(f"chrome.scripting.executeScript({{target: {{tabId: {tab_id}}}, func: () => document.querySelector('.video-player').click()}})")
+    time.sleep(1.5)
+    r = sw.js(f"grabCatcher.recordTab({tab_id})")
+    assert r["ok"] and r["seconds"] >= 2, r
+    recs = sorted((out / "127.0.0.1").glob("*(recorded*).webm"))
+    assert len(recs) == 2 and all(f.stat().st_size > 20_000 for f in recs), recs
+    for c in (b, sw):
+        c.close()
+
+
+def test_crawl_clicks_a_player_embedded_from_another_site(site, browser, grab_server, tmp_path):
+    """A player in a frame from another site: the crawl finds it inside the frame, clicks it for real (twice) where
+    the frame is on the page, and presses its Download button there."""
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    b, tab_id = _open_tab(dbg, sw, f"{site}/framed.html")
+    time.sleep(1)
+    assert sw.js(f"grabCatcher.crawlStart({{tabId: {tab_id}}})")["ok"]
+    status = _crawl_done(sw)
+    assert status["step"] == "Done" and status["buttons"] == 1 and status["real"], status
+    folder = tmp_path / "downloads" / "Grab" / "127.0.0.1"
+    _wait(lambda: (folder / "Framed 9.mp4").is_file() and (folder / "Framed 9.mp4").stat().st_size > 1000, 30, "the embedded video")
+    for c in (b, sw):
         c.close()
 
 

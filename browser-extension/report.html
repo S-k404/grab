@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crawl report</title>
+<style>
+  :root { --bg: #fff; --text: #15171c; --muted: #6a7280; --line: #e2e5ea; --err: #cf3434; --ok: #19864a; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #16191e; --text: #e9ebee; --muted: #9aa2ad; --line: #2b3038; --err: #ff6f6f; --ok: #4cc47f; color-scheme: dark; } }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin-bottom: 18px; overflow-wrap: anywhere; }
+  .totals { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-bottom: 18px; }
+  .totals b { font-size: 18px; display: block; }
+  .totals span { color: var(--muted); font-size: 12px; }
+  .wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  td.n { text-align: right; font-variant-numeric: tabular-nums; }
+  td a { color: inherit; overflow-wrap: anywhere; }
+  .fail { color: var(--err); font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
+  .none { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Crawl report</h1>
+  <div class="sub" id="sub">No crawl yet.</div>
+  <div class="totals" id="totals"></div>
+  <div class="wrap"><table id="table" hidden>
+    <thead><tr><th>Page</th><th>Played</th><th>Site's button</th><th>In Brave</th><th>To Grab</th><th>Recorded</th><th>To check</th><th>Too short</th><th>Nothing loaded</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table></div>
+</main>
+<script type="module" src="report.js"></script>
+</body>
+</html>
