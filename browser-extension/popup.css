@@ -91,3 +91,14 @@ footer a { color: var(--accent); }
 .crawl .row .btn { margin: 0; padding: 0 14px; }
 .crawl select { height: 26px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; }
 #crawlState { text-transform: none; letter-spacing: 0; }
+
+details#cMore { margin: 4px 0 6px; }
+details#cMore summary { cursor: pointer; color: var(--muted, #888); font-size: 12px; margin-bottom: 4px; }
+details#cMore label { display: block; margin: 4px 0; font-size: 12px; }
+.rvlist { max-height: 220px; overflow: auto; border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 2px 6px; margin: 4px 0; }
+.rvlist label { display: flex; gap: 6px; align-items: center; font-size: 12px; padding: 3px 0; border-bottom: 1px solid rgba(128,128,128,.15); }
+.rvlist label:last-child { border-bottom: 0; }
+.rvlist .k { flex: none; font-weight: 600; min-width: 46px; }
+.rvlist .u { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rvlist .page { color: var(--muted, #888); font-size: 11px; padding-top: 4px; }
+.row.rec { margin-top: 6px; align-items: center; }

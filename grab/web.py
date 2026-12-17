@@ -218,7 +218,7 @@ def _pick_thumb(handler: "Handler", q: dict):
 
 
 def _add_picked(page: str, title: str, items, base_opts: Options, ua: str = "", heading: str = "{n} picked from {name}",
-                now: bool = False):
+                now: bool = False, cookies_file: str = ""):
     """Download exactly these [{url, page, kind, name}]: what you ticked in the picker, or in the extension's
     "Everything on page". One row in the list, saved in a folder named after the page. Files (pictures, plain
     videos) are fetched as they are, each under its own name; posts, and videos that are a web page, go through
@@ -245,13 +245,15 @@ def _add_picked(page: str, title: str, items, base_opts: Options, ua: str = "", 
     folder = (title or host or "page").replace("/", "-").encode()[:80].decode(errors="ignore").strip()
     headers = {**(base_opts.headers or {}), **({"User-Agent": ua} if ua else {})}
     own = dict(title="", filename="", items="", scan=0, watch="", subfolder=folder)
+    # the browser's own cookies for these files' hosts (a crawl sends them): fetched the way the browser fetched them
+    login = {"cookies_file": cookies_file} if cookies_file else {}
     mode = "auto" if base_opts.mode == "direct" else base_opts.mode
     batches = [
         # one plain connection each, named by batch_names
         ([u for u, _ in files], dataclasses.replace(base_opts, mode="direct", aria2=False, clip="", referer=page,
-                                                    headers=headers, **own), batch_names(files, hints)),
+                                                    headers=headers, **login, **own), batch_names(files, hints)),
         (streams, dataclasses.replace(base_opts, mode="auto" if mode == "images" else mode, referer=page,
-                                      headers=headers, **own), {}),
+                                      headers=headers, **login, **own), {}),
         (posts, dataclasses.replace(base_opts, mode=mode, referer="", **own), {}),
     ]
     batches = [b for b in batches if b[0]]
@@ -329,7 +331,8 @@ class Handler(BaseHTTPRequestHandler):
             # pages can't read the answer anyway (no CORS header for them)
             return self._ext_send(200, {"app": "grab", "version": __version__,
                                         "extension": _ext_version(EXT_SOURCE) or _ext_version(state_dir() / "browser-extension"),
-                                        "preset": State.prefs().get("preset", "best")})
+                                        "preset": State.prefs().get("preset", "best"),
+                                        "downloads_sub": _downloads_sub()})
         if u.path == "/api/ext/check":  # read-only: "does Grab know this site?"
             page = (q.get("url") or [""])[0]
             return self._ext_send(200, {"site": _supported_site(page) if page.startswith("http") else None})
@@ -371,6 +374,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._ext_add()
         if urllib.parse.urlparse(self.path).path == "/api/ext/add_many":
             return _ext_add_many(self)
+        if urllib.parse.urlparse(self.path).path == "/api/ext/record":
+            return _ext_record(self)
         if urllib.parse.urlparse(self.path).path == "/api/ext/cookies":
             # logins shared by the extension (only for the sites it's set to share)
             if not self._extension():
@@ -600,12 +605,81 @@ def _ext_add_many(handler: Handler):
         return handler._ext_send(400, {"error": "bad json"})
     prefs = State.prefs()
     base = Options.from_dict({**State.base_options().to_dict(), **PRESETS.get(prefs.get("preset", "best"), {})})
+    cookies = body.get("cookies")
+    cookies_file = ""
+    if isinstance(cookies, list) and cookies:
+        from .core import save_crawl_cookies
+        cookies_file = save_crawl_cookies(cookies)
     group = _add_picked(str(body.get("page") or ""), str(body.get("title") or "")[:200], body.get("items"), base,
                         str(body.get("user_agent") or ""),
-                        heading="{n} crawled from {name}" if body.get("crawled") else "{n} files from {name}")
+                        heading="{n} crawled from {name}" if body.get("crawled") else "{n} files from {name}",
+                        cookies_file=cookies_file)
     if not group:
         return handler._ext_send(400, {"error": "nothing to download"})
     return handler._ext_send(200, {"added": group.children, "id": group.id})
+
+
+def _downloads_sub() -> str:
+    """Grab's download folder as a path inside ~/Downloads ("grab"), so files the browser downloads for a crawl
+    land next to Grab's; "" when it's somewhere else."""
+    try:
+        out = Path(State.base_options().out_dir).expanduser().resolve()
+        return out.relative_to((Path.home() / "Downloads").resolve()).as_posix()
+    except (ValueError, OSError, AttributeError):
+        return ""
+
+
+_RECORDINGS: dict[str, dict] = {}
+_REC_LOCK = threading.Lock()
+
+
+def _ext_record(handler: Handler):
+    """A video the extension records while it plays (players that never fetch a file or a playlist of their own),
+    sent in order, piece by piece: ?id=&seq=0,1,2…&name=&page=&end=1 on the last. Saved in Grab's folder as
+    "<name> (recorded).webm"."""
+    if not handler._extension():
+        return handler._send(403, {"error": "forbidden"})
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
+    rid = (q.get("id") or [""])[0]
+    try:
+        seq = int((q.get("seq") or ["-1"])[0])
+        n = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        return handler._ext_send(400, {"error": "bad request"})
+    if not (8 <= len(rid) <= 64 and rid.isalnum()) or seq < 0 or n < 0 or n > 64 * 1024 * 1024:
+        return handler._ext_send(400, {"error": "bad request"})
+    data = handler.rfile.read(n) if n else b""
+    from .core import sanitize_filename, site_folder
+    with _REC_LOCK:
+        rec = _RECORDINGS.get(rid)
+        if seq == 0 and not rec:
+            page = (q.get("page") or [""])[0]
+            name = sanitize_filename((q.get("name") or [""])[0])[:150] or "video"
+            out = Path(State.base_options().out_dir).expanduser()
+            try:
+                if page.startswith("http"):
+                    out = out / site_folder(page)
+            except Exception:  # noqa: BLE001 - the main folder will do
+                pass
+            out.mkdir(parents=True, exist_ok=True)
+            final, k = out / f"{name} (recorded).webm", 2
+            while final.exists():
+                final, k = out / f"{name} (recorded {k}).webm", k + 1
+            rec = _RECORDINGS[rid] = {"part": final.with_suffix(".webm.part"), "final": final, "next": 0, "size": 0}
+        if not rec or seq != rec["next"]:
+            return handler._ext_send(409, {"error": "out of order", "next": rec["next"] if rec else 0})
+        with open(rec["part"], "ab") as f:
+            f.write(data)
+        rec["next"] += 1
+        rec["size"] += len(data)
+        if (q.get("end") or ["0"])[0] == "1":
+            del _RECORDINGS[rid]
+            if rec["size"] == 0:
+                rec["part"].unlink(missing_ok=True)
+                return handler._ext_send(200, {"ok": False, "error": "Nothing was recorded"})
+            rec["part"].rename(rec["final"])
+            return handler._ext_send(200, {"ok": True, "saved": str(rec["final"]), "size": rec["size"]})
+    return handler._ext_send(200, {"ok": True})
 
 
 def main(argv=None):

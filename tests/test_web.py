@@ -503,3 +503,75 @@ def test_a_web_page_posing_as_a_picture_fails_instead_of_being_saved(gui, site):
     assert [j["status"] for j in jobs] == ["error", "error"], [(j["url"], j["files"]) for j in jobs]
     assert all("HTML page instead of media" in j["error"] for j in jobs)
     assert not [f for f in (tmp / "dl").rglob("*") if f.is_file()]
+
+
+def _post_raw(url, data: bytes, origin=None):
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"Content-Type": "application/octet-stream", **({"Origin": origin} if origin else {})})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+def test_a_crawl_downloads_with_the_browsers_cookies_and_refuses_empty_files(gui, site):
+    """A crawled page's files come with the browser's cookies for their hosts (kept private, in a file only you can
+    read), so a file only the logged-in browser may have downloads; a file that comes back empty fails with the
+    reason instead of leaving an empty "video.mp4"."""
+    base, _, tmp = gui
+    page = f"{site}/crawl.html"
+    cookies = [{"domain": "127.0.0.1", "hostOnly": True, "path": "/", "name": "session", "value": "ok123", "secure": False}]
+    body = {"page": page, "title": "Crawled", "crawled": True, "cookies": cookies, "items": [
+        {"url": f"{site}/cookie-protected/clip.mp4", "kind": "video", "name": "Clip"},
+        {"url": f"{site}/empty/blank.mp4", "kind": "video", "name": "Blank"}]}
+    assert post(base + "/api/ext/add_many", body, origin=EXT)["added"] == 2
+    jobs = {j["url"].rsplit("/", 1)[-1]: j for j in wait_jobs(base) if j["parent"]}
+    assert jobs["clip.mp4"]["status"] == "done", jobs["clip.mp4"]["error"]
+    assert jobs["blank.mp4"]["status"] == "error" and "empty file" in jobs["blank.mp4"]["error"], jobs["blank.mp4"]
+    saved = {f.name for f in (tmp / "dl" / "127.0.0.1" / "Crawled").iterdir()}
+    assert saved == {"clip.mp4"}, saved                                   # no empty blank.mp4 left behind
+    kept = list((tmp / "state" / "logins").glob("crawl-*.txt"))
+    assert len(kept) == 1 and oct(kept[0].stat().st_mode & 0o777) == "0o600"
+    assert "ok123" in kept[0].read_text()
+    # without the cookies the protected file isn't given out (the cookies really were what made it work)
+    post(base + "/api/ext/add_many", {**body, "cookies": [], "title": "No cookies",
+                                      "items": [{"url": f"{site}/cookie-protected/vp9.webm", "kind": "video"}]}, origin=EXT)
+    late = [j for j in wait_jobs(base) if j["url"].endswith("vp9.webm")]
+    assert late and late[0]["status"] == "error"
+
+
+def test_not_media_reason_tells_a_video_from_an_error_message():
+    from grab.extract import not_media_reason
+    mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 100
+    assert not_media_reason("clip.mp4", mp4, 5000) == ""
+    assert "empty" in not_media_reason("clip.mp4", b"", 0)
+    assert "web page" in not_media_reason("clip.mp4", b"<!DOCTYPE html><html>Forbidden", 40)
+    assert "JSON" in not_media_reason("clip.mp4", b'{"error": "token expired"}', 26)
+    assert "playlist" in not_media_reason("clip.mp4", b"#EXTM3U\n#EXT-X-VERSION:3\n", 30)
+    assert not_media_reason("photo.jpg", b"\xff\xd8\xff\xe0" + b"\x00" * 50, 54) == ""
+    assert not_media_reason("notes.txt", b"hello", 5) == ""               # not supposed to be media: left alone
+    assert not_media_reason("clip.mp4", bytes(range(256)) * 4, 1024) == ""  # binary we don't recognise: kept
+
+
+def test_a_recording_from_the_extension_is_saved_piece_by_piece(gui):
+    base, _, tmp = gui
+    q = "id=abcdef0123456789&name=My%20Clip&page=https%3A%2F%2Fexample.com%2Fwatch%2F1"
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _post_raw(f"{base}/api/ext/record?{q}&seq=0", b"x")              # only the extension may send one
+    assert e.value.code == 403
+    assert _post_raw(f"{base}/api/ext/record?{q}&seq=0", b"\x1aE\xdf\xa3webm-part-one", origin=EXT)["ok"]
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _post_raw(f"{base}/api/ext/record?{q}&seq=5", b"lost", origin=EXT)  # out of order: refused, nothing written
+    assert e.value.code == 409
+    assert _post_raw(f"{base}/api/ext/record?{q}&seq=1", b"-part-two", origin=EXT)["ok"]
+    done = _post_raw(f"{base}/api/ext/record?{q}&seq=2&end=1", b"", origin=EXT)
+    assert done["ok"] and done["saved"].endswith("My Clip (recorded).webm")
+    f = Path(done["saved"])
+    assert f.read_bytes() == b"\x1aE\xdf\xa3webm-part-one-part-two"
+    assert f.parent.name == "example.com" and f.parent.parent == tmp / "dl"
+    with pytest.raises(urllib.error.HTTPError) as e:                     # a bad id
+        _post_raw(f"{base}/api/ext/record?id=../../x&seq=0", b"x", origin=EXT)
+    assert e.value.code == 400
+
+
+def test_ping_says_where_grabs_folder_is_inside_downloads(gui):
+    base, _, _ = gui
+    assert "downloads_sub" in get(base + "/api/ext/ping")

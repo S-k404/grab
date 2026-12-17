@@ -171,6 +171,28 @@ def missing_media_ext(name: str, head: bytes) -> str:
     return sniff_media_ext(head)
 
 
+def not_media_reason(name: str, head: bytes, size: int) -> str:
+    """Why a downloaded file named like a video, a sound or a picture isn't one ("" when it may well be): it came
+    back empty, or as text - an error message, a web page, JSON - which is what an expired or login-only link sends."""
+    ext = Path(name).suffix.lower().lstrip(".")
+    if ext not in (_VIDEO_EXTS | _AUDIO_EXTS | _IMAGE_EXTS):
+        return ""
+    if size == 0:
+        return "The server sent an empty file (the link may have expired, or the site only gives it to the browser)"
+    if sniff_media_ext(head) or head[:4] in (b"\x89PNG", b"GIF8", b"RIFF") or head[:3] == b"\xff\xd8\xff":
+        return ""
+    text = head.lstrip()[:200]
+    if not text:
+        return "The server sent an empty file (the link may have expired, or the site only gives it to the browser)"
+    printable = sum(32 <= b < 127 or b in (9, 10, 13) for b in text) / len(text)
+    if printable > 0.95 and size < 2 * 1024 * 1024:
+        what = ("a web page" if text.lower().startswith((b"<!doctype", b"<html", b"<head", b"<body")) else
+                "an error message (JSON)" if text[:1] in (b"{", b"[") else
+                "a playlist, not the file" if text.startswith(b"#EXTM3U") else "a text message")
+        return f"The server sent {what} instead of the file (the link may have expired, or it needs your login)"
+    return ""
+
+
 def _filename_from_cd(cd: str) -> str:
     """Safely extract a basename filename from a Content-Disposition header."""
     if not cd:

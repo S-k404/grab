@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Grab Stream Catcher",
-  "version": "1.5.0",
-  "description": "Sends the pictures, videos and streams you pick to Grab: a button on what you point at, a crawl that plays every video on a page, and more.",
+  "version": "1.6.0",
+  "description": "Sends the pictures, videos and streams you pick to Grab: a button on what you point at, a crawl that clicks every video and its Download button, and more.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAj9SIQ4/BPWpzHAAmm987hxYwIBL8DUqeQo3Kk/J4majvbSNiHGly6Wl0H9rIrr7FfclVCCXEO27DKk7FbTiPYCu3Qop8LXgfMtK2P7e1fsXON6g69Wr6FGFr1xp2/Yw7z0Nnhb9nVakxBUU/yua6zr4OmT2teM1ZgpJVKrMRq9jB8DbnRbH9YpWAKKLilrS7xhoGMRXtFETnEeODB4SOy2PCR2MhB5Mxa8VUHCqixg965EEJnnzAv6Sn7rkwUi6l4+wOY+RFgNYgZxWLGhvt4KizyrtJouDTK6ro7+0OAtYkspzkyH/oyvhyRPeN0U5AIDqOXSPpHnGUDcOvOLOHWwIDAQAB",
   "minimum_chrome_version": "116",
   "permissions": [
@@ -11,7 +11,10 @@
     "contextMenus",
     "tabs",
     "cookies",
-    "scripting"
+    "scripting",
+    "downloads",
+    "debugger",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -41,6 +44,10 @@
     "download-hovered": {
       "suggested_key": { "default": "Alt+Shift+D" },
       "description": "Download the picture or video under the mouse with Grab"
+    },
+    "crawl-page": {
+      "suggested_key": { "default": "Alt+Shift+C" },
+      "description": "Crawl this page with your last crawl settings (press again to stop)"
     }
   },
   "action": {

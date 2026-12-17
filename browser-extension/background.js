@@ -6,7 +6,8 @@
 
 import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey, sniffable, sniffKind } from "./detect.js";
 import { scanPage, scanStreams, mergeScans, pickItems } from "./scan.js";
-import { crawlScroll, crawlTargets, crawlClick, crawlPause, crawlLinks, followable, pageKey, crawlResults } from "./crawl.js";
+import { crawlScroll, crawlTargets, crawlAim, crawlFrameAt, crawlPlay, crawlPause, crawlDismiss, crawlDlMark, crawlDownloads, crawlTap, crawlNext,
+         crawlLinks, crawlBiggestVideo, crawlRecord, followable, pageKey, crawlResults, fileLike, dlPath, dlFolder, crawlSettings, longEnough } from "./crawl.js";
 import "./media.js";  // globalThis.grabMedia
 
 // Grab takes the first free port from 8765 up (it tries 20)
@@ -318,7 +319,8 @@ async function findGrab(quiet = false) {
   if (i < 0) return null;
   const port = list[i];
   // the extension Grab ships, so the popup can say when this one is older
-  chrome.storage.local.set({ grabVersion: answers[i].version || "", grabExtension: answers[i].extension || "" }).catch(() => {});
+  chrome.storage.local.set({ grabVersion: answers[i].version || "", grabExtension: answers[i].extension || "",
+                             grabDownloadsSub: answers[i].downloads_sub ?? "" }).catch(() => {});
   // remember Grab's private key, so even the grab:// fallback (Grab closed) downloads right away
   if (!quiet) {
     fetch(`http://127.0.0.1:${port}/api/ext/hello`, { method: "POST" }).then((h) => h.json())
@@ -530,13 +532,13 @@ async function sendMany({ page, title, items }) {
   return addMany(port, { page, title, items });
 }
 
-async function addMany(port, { page, title, items, crawled = false }) {
+async function addMany(port, { page, title, items, crawled = false, cookies = null }) {
   let r;
   try {
     r = await fetch(`http://127.0.0.1:${port}/api/ext/add_many`, {
       method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(30000),
       body: JSON.stringify({ page, title, crawled, items: items.map(({ url, kind, name }) => ({ url, kind, name, page })),
-                             user_agent: navigator.userAgent }),
+                             user_agent: navigator.userAgent, ...(cookies?.length ? { cookies } : {}) }),
     });
   } catch (e) {
     return { ok: false, error: friendly(0, e?.message || e) };
@@ -649,8 +651,15 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     if (msg.type === "sendMany") return sendMany(msg);
     if (msg.type === "setAuto") return setAuto(msg);
     if (msg.type === "crawlStart") return crawlStart(msg);
+    if (msg.type === "crawlResume") return crawlStart({ tabId: msg.tabId, resume: true });
     if (msg.type === "crawlStop") { crawl.stop = true; return { ok: true }; }
+    if (msg.type === "crawlForget") { await chrome.storage.local.remove("crawlResume"); return { ok: true }; }
     if (msg.type === "crawlStatus") return crawlStatus();
+    if (msg.type === "crawlSendReview") return crawlSendReview(msg);
+    if (msg.type === "crawlDiscard") { await chrome.storage.local.remove("crawlReview"); return { ok: true }; }
+    if (msg.type === "recordTab") return recordTab(msg.tabId);
+    if (msg.type === "recordStop") { for (const r of recordings.values()) r.stop = true; return { ok: true }; }
+    if (msg.type === "recChunk") return recChunk(msg);
     if (msg.type === "versions") {
       await findGrab(true);
       const { grabVersion = "", grabExtension = "" } = await chrome.storage.local.get(["grabVersion", "grabExtension"]);
@@ -662,36 +671,65 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 });
 
 // ---------------------------------------------------------------- crawl
-// "Crawl" in the popup: in the tab you started it from, scroll the page so it loads everything, click every
-// video (twice when the first click only shows the player), catch the links that loads, and send each page's
-// finds to Grab. With "follow links" it then opens the pages this one links to on the same site, one by one,
-// up to the depth and page count you chose. It never clicks links: video thumbnails that link to their own
-// page are visited as pages instead. Stop it from the popup, or by closing the tab.
+// "Crawl" in the popup (or right-click → Crawl this page, or Alt+Shift+C): in the tab you started it from, scroll
+// the page so it loads everything, click every video (twice when the first click only shows the player), press
+// the site's own Download button for it when it has one, and download what that and the player load the way the
+// browser does: plain files with the browser's own downloads, streams (which come in pieces) through Grab with
+// the browser's cookies. With "next pages" / "follow links" it goes on to the list's next pages and the pages
+// this one links to on the same site. It never clicks links to other pages: video thumbnails that link to their
+// own page are visited as pages instead. Stop it from the popup, with Alt+Shift+C, or by closing the tab; it
+// can be resumed later where it stopped.
 
 const crawl = { running: false, tabId: -1, caught: [] };
 const CLICK_WAIT = 4000;       // after a click: how long to wait for the video's link to load
-const MAX_TARGETS = 80;        // things clicked per page
+const MAX_TARGETS = 80;        // things clicked per pass
+const MAX_PAGE_TARGETS = 1000; // things clicked on one page, "to the very end" included
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const STATUS_KEYS = ["running", "tabId", "windowId", "site", "start", "current", "step", "pages", "found", "sent", "clicked", "downloads", "failed",
+                     "buttons", "recorded", "skipped", "reviewed", "real", "error", "warn", "began", "ended", "maxPages", "review"];
 async function crawlSave() {
-  const { caught, queue, seen, keys, ...rest } = crawl;  // what the popup shows
-  await chrome.storage.session.set({ crawl: { ...rest, queued: queue?.length || 0 } }).catch(() => {});
+  const status = Object.fromEntries(STATUS_KEYS.map((k) => [k, crawl[k]]));
+  await chrome.storage.session.set({ crawl: { ...status, queued: crawl.queue?.length || 0 } }).catch(() => {});
 }
 
 async function crawlStatus() {
   const { crawl: c } = await chrome.storage.session.get("crawl");
-  return c || { running: false };
+  const { crawlResume: r, crawlReview: rv } = await chrome.storage.local.get(["crawlResume", "crawlReview"]);
+  return { ...(c || { running: false }), resumable: !c?.running && r?.queue?.length ? { pages: r.queue.length, site: r.site, start: r.start } : null,
+           reviewing: rv?.items?.length || 0 };
 }
 
-// a worker restart ends a crawl (its state was in memory): say so instead of showing it as running forever
+// a worker restart ends a crawl (its state was in memory): say so, and keep it resumable
 const crawlReady = chrome.storage.session.get("crawl").then(({ crawl: c }) => {
-  if (c?.running) return chrome.storage.session.set({ crawl: { ...c, running: false, step: "Stopped: the browser paused the extension. Start it again to go on." } });
+  if (c?.running) return chrome.storage.session.set({ crawl: { ...c, running: false, step: `Stopped (at “${c.step}”): the browser paused the extension. Press Resume to go on` } });
 }).catch(() => {});
+
+// so it can be resumed where it stopped (after a stop, a browser restart, a closed tab)
+async function crawlKeep(current) {
+  if (!crawl.opts) return;
+  await chrome.storage.local.set({ crawlResume: {
+    opts: crawl.opts, site: crawl.site, start: crawl.start, began: crawl.began, windowId: crawl.windowId || 0,
+    queue: current ? [current, ...crawl.queue] : crawl.queue, seen: [...crawl.seen].slice(-20000), keys: [...crawl.keys].slice(-20000),
+    stats: { pages: crawl.pages - (current ? 1 : 0), found: crawl.found, sent: crawl.sent, clicked: crawl.clicked, downloads: crawl.downloads,
+             failed: crawl.failed, buttons: crawl.buttons, recorded: crawl.recorded, skipped: crawl.skipped },
+  } }).catch(() => {});
+}
+
+// what each page gave, for the report (report.html)
+async function crawlLogSave() {
+  await chrome.storage.local.set({ crawlLog: { site: crawl.site, start: crawl.start, began: crawl.began, ended: crawl.ended, step: crawl.step,
+                                               pages: crawl.log.slice(-1000) } }).catch(() => {});
+}
+function logFor(page) {
+  return crawl.log?.findLast?.((l) => l.url === page) || crawl.log?.[crawl.log.length - 1];
+}
 
 function inPage(tabId, func, args = [], frameIds) {
   const target = frameIds ? { tabId, frameIds } : { tabId, allFrames: true };
   return chrome.scripting.executeScript({ target, func, args }).catch(() => []);
 }
+const first = async (p) => (await p)[0]?.result;
 
 async function waitLoaded(tabId, ms = 25000) {
   const end = Date.now() + ms;
@@ -704,26 +742,400 @@ async function waitLoaded(tabId, ms = 25000) {
   return chrome.tabs.get(tabId);
 }
 
-async function crawlStart({ tabId, follow = false, depth = 1, maxPages = 30, pictures = false, videos = true }) {
+async function goTo(tabId, url) {
+  await chrome.tabs.update(tabId, { url });
+  await sleep(500);
+  const tab = await waitLoaded(tabId);
+  await sleep(1500);  // players set themselves up after the page loads
+  return tab;
+}
+
+// ---- real clicks: the browser's own input, through the debugger (Brave shows a bar while it's on)
+
+const dbg = { tabId: -1, on: false };
+async function dbgOn(tabId) {
+  if (dbg.on && dbg.tabId === tabId) return true;
+  await dbgOff();
+  try {
+    await chrome.debugger.attach({ tabId }, "1.3");
+  } catch (e) {
+    crawl.warn = /another debugger|already attached/i.test(String(e)) ? "Real clicks off: close the developer tools on that tab." : "Real clicks off: using page clicks.";
+    return false;
+  }
+  Object.assign(dbg, { tabId, on: true });
+  // the page behaves as if its window has focus, also while you use another window
+  await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+  return true;
+}
+async function dbgOff() {
+  if (!dbg.on) return;
+  dbg.on = false;
+  await chrome.debugger.detach({ tabId: dbg.tabId }).catch(() => {});
+}
+chrome.debugger.onDetach.addListener((source, reason) => {
+  if (source.tabId !== dbg.tabId) return;
+  dbg.on = false;
+  if (crawl.running && reason === "canceled_by_user") { crawl.real = false; crawl.warn = "Real clicks off (the debugging bar was closed): using page clicks."; }
+});
+async function realClick(x, y) {
+  const send = (p) => chrome.debugger.sendCommand({ tabId: dbg.tabId }, "Input.dispatchMouseEvent", p);
+  await send({ type: "mouseMoved", x, y });
+  await send({ type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+  await sleep(40);
+  await send({ type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
+}
+
+/** Click a marked thing: a real click where it is when possible, else nothing (the caller makes a page click). */
+async function press(tabId, frameId, id, attr, allowLink) {
+  const aim = (await first(inPage(tabId, crawlAim, [id, attr, allowLink], [frameId]))) || { gone: true };
+  if (aim.gone || aim.link || !dbg.on || aim.overLink || aim.x < 0) return { ...aim, real: false };
+  let off = { x: 0, y: 0 };
+  if (!aim.top) {
+    if (!aim.child) return { ...aim, real: false };  // a frame inside a frame: can't tell where it is
+    off = await first(inPage(tabId, crawlFrameAt, [aim.href], [0]));
+    if (!off) return { ...aim, real: false };
+  }
+  try {
+    await realClick(aim.x + off.x, aim.y + off.y);
+    return { ...aim, real: true };
+  } catch {
+    dbg.on = false;
+    return { ...aim, real: false };
+  }
+}
+
+/** Click a video target (real or page click), play it muted, and say what it plays. */
+async function playTarget(tabId, t) {
+  const a = await press(tabId, t.frameId, t.id, "data-grab-crawl", false);
+  if (a.gone || a.link) return a;
+  const r = (await first(inPage(tabId, crawlPlay, [t.id, a.x ?? -1, a.y ?? -1, !a.real], [t.frameId]))) || {};
+  return { ...r, real: a.real };
+}
+
+// ---- downloads through the browser itself: its cookies, its connection, the page as referrer
+
+const dlInfo = new Map();      // downloadId -> {url, page, title, folder, ruleId, fallback, site}
+const dlPending = new Map();   // url -> {page, title, folder}: our own downloads, until the browser gives them an id
+const dlWatch = { open: 0, started: 0 };  // a site's download button was just pressed: the next download is from it
+let dlRule = 7000;
+
+async function crawlFolder() {
+  const { grabDownloadsSub = "" } = await chrome.storage.local.get("grabDownloadsSub");
+  return dlFolder(grabDownloadsSub, crawl.site || "crawl");
+}
+
+/**
+ * Is this link a file the browser can download? Asks for its first bytes, as the browser (its cookies, the page as
+ * Referer). "" if it looks fine (or can't tell), else why not. Done before every download the crawl starts itself:
+ * a few failed downloads in a row crash the extension's service worker in Chromium browsers.
+ */
+async function probe(url) {
+  try {
+    const r = await fetch(url, { headers: { Range: "bytes=0-4095" }, credentials: "include", cache: "no-store", signal: AbortSignal.timeout(15000) });
+    const type = (r.headers.get("content-type") || "").toLowerCase();
+    const total = Number((r.headers.get("content-range") || "").split("/")[1] ?? NaN);
+    let first = new Uint8Array();
+    if (r.body) {
+      const reader = r.body.getReader();
+      first = (await reader.read()).value || first;
+      reader.cancel().catch(() => {});
+    }
+    if (!r.ok) return `the site refused it (HTTP ${r.status})`;
+    if (total === 0 || !first.length) return "the site sent an empty file";
+    if (/^(text\/html|application\/json|application\/xhtml)/.test(type)) return "the site sent a web page instead of the file";
+    return "";
+  } catch {
+    return "";  // can't tell from here (a timeout, a CORS-only server): let the browser try
+  }
+}
+
+/** Download a file with the browser's own downloads, as the page would (its cookies, the page as Referer). */
+async function browserDownload(url, { page = "", title = "", folder = "", fallback = true } = {}) {
+  let host;
+  try { host = new URL(url).hostname; } catch { return { ok: false, error: "not a link" }; }
+  if (crawl.dlUrls?.has(url)) return { ok: true, duplicate: true };
+  const ruleId = ++dlRule;
+  if (page) {
+    await chrome.declarativeNetRequest.updateSessionRules({ addRules: [{
+      id: ruleId, priority: 1,
+      action: { type: "modifyHeaders", requestHeaders: [{ header: "Referer", operation: "set", value: page }] },
+      condition: { requestDomains: [host], tabIds: [chrome.tabs.TAB_ID_NONE] },
+    }] }).catch(() => {});
+  }
+  const bad = await probe(url);
+  if (bad) {
+    chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+    return { ok: false, error: bad, refused: /refused/.test(bad) };
+  }
+  crawl.dlUrls?.add(url);
+  dlPending.set(url, { page, title, folder });
+  try {
+    const id = await chrome.downloads.download({ url, conflictAction: "uniquify", saveAs: false });
+    dlInfo.set(id, { url, page, title, folder, ruleId, fallback, mine: true });
+    return { ok: true, id };
+  } catch (e) {
+    dlPending.delete(url);
+    chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+chrome.downloads.onCreated.addListener((item) => {
+  if (dlInfo.has(item.id) || item.byExtensionId === chrome.runtime.id) return;
+  // a download right after the crawl pressed a site's Download button is that video
+  if (crawl.running && dlWatch.open && Date.now() - dlWatch.open < 20000) {
+    dlInfo.set(item.id, { url: item.url, page: crawl.current, title: crawl.title || "", folder: crawl.folder, site: true });
+    dlWatch.started++;
+    for (const u of [item.url, item.finalUrl]) if (u) crawl.dlUrls?.add(u);  // the page loading it isn't a new find
+  }
+});
+
+function nameDownload(item, suggest) {
+  const info = dlInfo.get(item.id) || dlPending.get(item.url) || dlPending.get(item.finalUrl);
+  if (!info?.folder) return suggest();
+  dlPending.delete(item.url);
+  suggest({ filename: dlPath(info.folder, item.filename, info.title, item.mime), conflictAction: "uniquify" });
+}
+chrome.downloads.onDeterminingFilename.addListener(nameDownload);
+
+chrome.downloads.onChanged.addListener(async (d) => {
+  const info = dlInfo.get(d.id);
+  const state = d.state?.current;
+  if (!info || (state !== "complete" && state !== "interrupted")) return;
+  dlInfo.delete(d.id);
+  if (info.ruleId) chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [info.ruleId] }).catch(() => {});
+  const [item] = await chrome.downloads.search({ id: d.id }).catch(() => []);
+  let why = "";
+  if (state === "interrupted") why = `the download failed (${String(item?.error || d.error?.current || "error").toLowerCase().replace(/_/g, " ")})`;
+  else if (item && !item.fileSize && !item.bytesReceived) why = "the site sent an empty file";
+  else if (item && /^(text\/html|application\/json|text\/plain)/.test(item.mime || "") && (item.fileSize || 0) < 2 << 20) why = "the site sent a web page instead of the file";
+  if (!why) return;
+  if (state === "complete" && item) chrome.downloads.removeFile(d.id).catch(() => {});  // don't leave an empty "video.mp4"
+  if (crawl.running || crawl.ended) {
+    crawl.failed = (crawl.failed || 0) + 1;
+    const log = logFor(info.page);
+    if (log) (log.failed ||= []).push({ url: info.url, why });
+    crawlLogSave();
+    crawlSave();
+  }
+  // our own download of a file the player loaded: Grab gets a go at it, with the browser's cookies
+  if (info.mine && info.fallback && !/web page/.test(why)) {
+    const port = await findGrab(true);
+    if (port) await addMany(port, { page: info.page, title: info.title, items: [{ url: info.url, kind: "video", name: info.title }], crawled: true,
+                                    cookies: await cookiesFor([info.url]) });
+  }
+});
+
+function noteFailed(page, url, why) {
+  crawl.failed = (crawl.failed || 0) + 1;
+  const log = logFor(page);
+  if (log) (log.failed ||= []).push({ url, why });
+}
+
+/** The browser's cookies for these links' hosts (only those), so Grab fetches them the way the browser did. */
+async function cookiesFor(urls) {
+  const out = new Map();
+  const seenHosts = new Set();
+  for (const u of urls) {
+    let host;
+    try { host = new URL(u).host; } catch { continue; }
+    if (seenHosts.has(host)) continue;
+    seenHosts.add(host);
+    for (const c of await chrome.cookies.getAll({ url: u }).catch(() => [])) out.set(`${c.domain}|${c.path}|${c.name}`, c);
+    if (out.size > 1500) break;
+  }
+  return [...out.values()];
+}
+
+// tabs the crawled page opens (ads that pop up on a click, a download opening in a new tab): a file is
+// downloaded, a page of the same site is looked at for its download button, the rest closed
+const popups = [];
+chrome.tabs.onCreated.addListener(async (tab) => {
+  if (!crawl.running || tab.openerTabId !== crawl.tabId) return;
+  let url = "";
+  for (let i = 0; i < 24 && !url; i++) {
+    const t = await chrome.tabs.get(tab.id).catch(() => null);
+    if (!t) return;
+    const u = t.pendingUrl || t.url || "";
+    if (u && !/^(about:blank|chrome:|brave:|edge:)/.test(u)) url = u;
+    else await sleep(250);
+  }
+  chrome.tabs.remove(tab.id).catch(() => {});
+  chrome.tabs.update(crawl.tabId, { active: true }).catch(() => {});
+  if (url && crawl.running) popups.push({ url, time: Date.now() });
+});
+
+// ---- the site's own Download button
+
+/**
+ * Press the site's download button for one video (t), or for the whole page (t null), and see that a download
+ * starts. Follows a menu of qualities (a second round of buttons), a download page (the button leads to a page
+ * with the real one), and a new tab. Returns {done, moved} (moved: the tab left the page and came back).
+ */
+async function siteButton(tabId, page, t) {
+  let moved = false;
+  for (let round = 0; round < 3 && !crawl.stop; round++) {
+    const frames = await inPage(tabId, crawlDownloads, [t?.id || "", !t || round > 0 && moved]);
+    const list = frames.flatMap((f) => (f.result || []).map((c) => ({ ...c, frameId: f.frameId })))
+      .sort((a, b) => ({ near: 0, new: 1, page: 2 }[a.how] - { near: 0, new: 1, page: 2 }[b.how]) || (b.file - a.file) || (b.quality - a.quality));
+    const c = list[0];
+    if (!c) break;
+    crawl.step = `Pressing the site's “${c.label || "Download"}” button`;
+    await crawlSave();
+    if (c.file && c.href) {  // a link straight to the file: the browser downloads it (no click needed)
+      const r = await browserDownload(c.href, { page, title: crawl.title, folder: crawl.folder });
+      await inPage(tabId, crawlAim, [c.dl, "data-grab-dl", true], [c.frameId]);  // marks it done
+      if (r.ok) { if (!r.duplicate) crawl.downloads++; return { done: true, moved }; }
+      noteFailed(page, c.href, r.error);
+      continue;
+    }
+    const startedBefore = dlWatch.started, popsBefore = popups.length;
+    dlWatch.open = Date.now();
+    const p = await press(tabId, c.frameId, c.dl, "data-grab-dl", true);
+    if (p.gone) continue;
+    if (!p.real) await inPage(tabId, crawlTap, [c.dl], [c.frameId]);
+    // what happens: a download, a new tab, the tab going to another page, or more buttons (a menu)
+    let now = null;
+    for (let w = 0; w < 6000; w += 250) {
+      await sleep(250);
+      if (dlWatch.started > startedBefore) { crawl.downloads++; return { done: true, moved }; }
+      if (popups.length > popsBefore) break;
+      now = await chrome.tabs.get(tabId).catch(() => null);
+      if (now && pageKey(now.url) !== pageKey(page) && w > 1000) break;
+    }
+    for (const pop of popups.slice(popsBefore)) {
+      if (fileLike(pop.url)) {
+        const r = await browserDownload(pop.url, { page, title: crawl.title, folder: crawl.folder });
+        if (r.ok) { crawl.downloads++; return { done: true, moved }; }
+        noteFailed(page, pop.url, r.error);
+      } else if (followable(pop.url, crawl.site)) {  // a download page in a new tab: look at it here
+        await goTo(tabId, pop.url);
+        moved = true;
+        now = await chrome.tabs.get(tabId).catch(() => null);
+        break;
+      }
+    }
+    now ||= await chrome.tabs.get(tabId).catch(() => null);
+    if (now && pageKey(now.url) !== pageKey(page)) {
+      moved = true;
+      if (fileLike(now.url)) {  // the button opened the file itself in the tab
+        const r = await browserDownload(now.url, { page, title: crawl.title, folder: crawl.folder });
+        await goTo(tabId, page);
+        if (r.ok) { crawl.downloads++; return { done: true, moved }; }
+        noteFailed(page, now.url, r.error);
+        return { done: false, moved };
+      }
+      // a download page (often with a countdown): wait for its button, then go round again on it
+      await waitLoaded(tabId).catch(() => {});
+      for (let w = 0; w < 12000; w += 1000) {
+        const found = (await inPage(tabId, crawlDownloads, ["", true])).some((f) => f.result?.length);
+        if (found) break;
+        await sleep(1000);
+      }
+      page = (await chrome.tabs.get(tabId).catch(() => ({ url: page }))).url;
+      t = null;
+      continue;
+    }
+  }
+  return { done: false, moved };
+}
+
+// ---- recording a video that has no link (the page feeds it in pieces it makes itself)
+
+const recordings = new Map();  // rid -> {page, name, port}
+async function recordVideo(tabId, frameId, id, page, name, maxSeconds) {
+  const port = await findGrab(true);
+  if (!port) return { ok: false, error: "Grab isn't running" };
+  const rid = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
+  recordings.set(rid, { page, name, port });
+  try {
+    return (await first(inPage(tabId, crawlRecord, [id, maxSeconds, rid], [frameId]))) || { ok: false, error: "The page didn't record" };
+  } finally {
+    recordings.delete(rid);
+  }
+}
+async function recChunk(msg) {
+  const rec = recordings.get(msg.rid);
+  if (!rec) return { ok: false, error: "Recording stopped" };
+  const bytes = msg.data ? Uint8Array.from(atob(msg.data), (c) => c.charCodeAt(0)) : new Uint8Array();
+  const q = new URLSearchParams({ id: msg.rid, seq: String(msg.seq), name: rec.name || "video", page: rec.page || "", end: msg.end ? "1" : "0" });
+  try {
+    const r = await fetch(`http://127.0.0.1:${rec.port}/api/ext/record?${q}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" },
+                                                                              body: bytes, signal: AbortSignal.timeout(60000) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) return { ok: false, error: r.ok ? j.error || "Nothing was recorded" : friendly(r.status, j.error) };
+    if (msg.end && j.saved) rec.saved = j.saved;
+    return { ok: true, stop: rec.stop || (crawl.running && crawl.stop) };
+  } catch (e) {
+    return { ok: false, error: friendly(0, e?.message || e) };
+  }
+}
+
+/** "Record this video" in the popup: the biggest video on the page, from the start, until it ends (an hour at most). */
+async function recordTab(tabId) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || !/^https?:/.test(tab.url || "")) return { ok: false, error: "Open a web page first" };
+  const frames = await inPage(tabId, crawlBiggestVideo);
+  const best = frames.filter((f) => f.result).sort((a, b) => (b.result.playing - a.result.playing) || (b.result.w * b.result.h - a.result.w * a.result.h))[0];
+  if (!best) return { ok: false, error: "No video on this page (start playing it first)" };
+  chrome.storage.session.set({ recording: { tabId, began: Date.now(), page: tab.url } }).catch(() => {});
+  const r = await recordVideo(tabId, best.frameId, best.result.id, tab.url, tab.title || "", 3600);
+  chrome.storage.session.set({ recording: { tabId, ended: Date.now(), ...r } }).catch(() => {});
+  return r;
+}
+
+// ---- starting, stopping, resuming
+
+async function crawlStart(msg = {}) {
   await crawlReady;
   if (crawl.running) return { ok: false, error: "A crawl is already running" };
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  let tab = await chrome.tabs.get(msg.tabId).catch(() => null);
   if (!tab || !/^https?:/i.test(tab.url || "")) return { ok: false, error: "Open a web page first" };
-  const port = await findGrab();
-  if (!port) return { ok: false, error: "Grab isn't running. Open it, then try again." };
+  const port = await findGrab(true);
+  const { crawlOptions = {}, crawlResume } = await chrome.storage.local.get(["crawlOptions", "crawlResume"]);
+  const resume = msg.resume ? crawlResume : null;
+  if (msg.resume && !resume?.queue?.length) return { ok: false, error: "Nothing to resume" };
+  const opts = crawlSettings(crawlOptions, resume?.opts, msg.resume ? {} : msg);
+  if (!port && !(opts.browser && opts.review === false)) return { ok: false, error: "Grab isn't running. Open it, then try again." };
+  if (!msg.resume) await chrome.storage.local.set({ crawlOptions: opts });
+  let windowId = 0;
+  const from = tab.url;  // the page you started it on
+  if (opts.window) {  // a window of its own, so you can keep using yours (keep it visible: hidden pages don't play)
+    // resuming: the window it had, if it's still open
+    const old = resume?.windowId && await chrome.windows.get(resume.windowId, { populate: true }).catch(() => null);
+    const w = old?.tabs?.length ? old : await chrome.windows.create({ url: resume?.queue?.[0]?.url || from, focused: true, width: 1100, height: 800 });
+    windowId = w.id;
+    if (old) chrome.windows.update(w.id, { focused: true }).catch(() => {});
+    tab = await waitLoaded(w.tabs[0].id).catch(() => w.tabs[0]);
+  }
+  const site = resume?.site || siteOf(from);
+  const stats = resume?.stats || {};
   Object.assign(crawl, {
-    running: true, stop: false, tabId, start: tab.url, site: siteOf(tab.url), follow: !!follow,
-    depth: follow ? Math.max(1, Math.min(5, Number(depth) || 1)) : 0, maxPages: follow ? Math.max(1, Math.min(1000, Number(maxPages) || 30)) : 1,
-    pictures: !!pictures, videos: videos !== false, queue: [{ url: tab.url, depth: 0 }], seen: new Set([pageKey(tab.url)]),
-    keys: new Set(), caught: [], pages: 0, found: 0, sent: 0, clicked: 0, current: tab.url, step: "Starting", error: "", warn: "", began: Date.now(), ended: 0,
+    running: true, stop: false, tabId: tab.id, windowId, opts, start: resume?.start || from, site, ...opts,
+    depth: opts.follow ? opts.depth : 0, maxPages: opts.follow || opts.next ? opts.maxPages : 1,
+    queue: resume ? resume.queue : [{ url: from, depth: 0 }], seen: new Set(resume ? resume.seen : [pageKey(from)]),
+    keys: new Set(resume?.keys || []), caught: [], log: resume ? (await chrome.storage.local.get("crawlLog")).crawlLog?.pages || [] : [],
+    pages: stats.pages || 0, found: stats.found || 0, sent: stats.sent || 0, clicked: stats.clicked || 0, downloads: stats.downloads || 0,
+    failed: stats.failed || 0, buttons: stats.buttons || 0, recorded: stats.recorded || 0, skipped: stats.skipped || 0, reviewed: 0,
+    current: from, step: resume ? "Resuming" : "Starting", error: "", warn: "", began: resume?.began || Date.now(), ended: 0, title: "",
+    folder: "", real: false, useButtons: opts.buttons, dlUrls: new Set(),
   });
+  if (resume) crawl.maxPages = Math.max(crawl.maxPages, crawl.pages + 1);
+  crawl.folder = await crawlFolder();
+  if (!resume && opts.review) await chrome.storage.local.set({ crawlReview: { began: crawl.began, site, items: [] } });
+  if (opts.real) crawl.real = await dbgOn(tab.id);
   await crawlSave();
   crawlRun(port).catch((e) => { crawl.error = String(e?.message || e); }).finally(async () => {
     crawl.running = false;
     crawl.ended = Date.now();
     crawl.step = crawl.error ? `Stopped: ${crawl.error}` : crawl.stop ? "Stopped" : "Done";
+    await dbgOff();
+    if (crawl.stop || crawl.error) await crawlKeep(null);
+    else await chrome.storage.local.remove("crawlResume");
+    await crawlLogSave();
     await crawlSave();
-    badge(tabId);
+    badge(crawl.tabId);
+    if (crawl.windowId && !crawl.stop && !crawl.error) chrome.windows.remove(crawl.windowId).catch(() => {});
   });
   return { ok: true };
 }
@@ -732,7 +1144,21 @@ async function crawlRun(port) {
   while (crawl.queue.length && !crawl.stop && crawl.pages < crawl.maxPages) {
     const entry = crawl.queue.shift();
     crawl.pages++;
-    await crawlPage(entry, port);
+    await crawlKeep(entry);
+    let finished;
+    try {
+      finished = await crawlPage(entry, port);
+    } catch (e) {
+      crawl.queue.unshift(entry);
+      crawl.pages--;
+      throw e;
+    }
+    if (!finished) {  // stopped half way: that page comes first next time
+      crawl.queue.unshift(entry);
+      crawl.pages--;
+    }
+    await crawlKeep(null);
+    await crawlLogSave();
   }
 }
 
@@ -743,25 +1169,28 @@ async function crawlPage(entry, port) {
   await crawlSave();
   let tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab) throw new Error("The crawl's tab was closed");
-  if (pageKey(tab.url) !== pageKey(entry.url)) {
-    await chrome.tabs.update(tabId, { url: entry.url });
-    await sleep(500);
-  }
-  tab = await waitLoaded(tabId);
-  await sleep(1500);  // players set themselves up after the page loads
+  if (pageKey(tab.url) !== pageKey(entry.url)) tab = await goTo(tabId, entry.url);
+  else { tab = await waitLoaded(tabId); await sleep(1500); }
+  if (crawl.real && !dbg.on) crawl.real = await dbgOn(tabId);
   const page = tab.url;
+  crawl.title = tab.title || "";
   crawl.seen.add(pageKey(page));
   crawl.caught = [];
+  const log = { url: page, title: crawl.title, clicked: 0, nothing: 0, buttons: 0, browser: 0, grab: 0, recorded: 0, skipped: 0, review: 0, failed: [] };
+  crawl.log.push(log);
   const files = new Map();      // plain video files the players named
+  const handled = new Set();    // links whose video the site's Download button already got
+  const durations = new Map();  // link -> seconds, from the player that loaded it
   let played = false;
   const vp = videoPage(page);
 
-  // 1. scroll, so lazy lists load every video
+  // 1. scroll, so lazy lists load every video (and press "Load more")
   crawl.step = "Scrolling through the page";
   await crawlSave();
-  await inPage(tabId, crawlScroll, [25], [0]);
+  const budget = crawl.scroll === "end" ? 400 : 25;
+  let used = (await first(inPage(tabId, crawlScroll, [Math.min(budget, 25), true], [0])))?.steps || 0;
 
-  // 2. click every video, one at a time
+  // 2. click every video, one at a time; on a long page, screen by screen down to the end
   const thumbs = new Set();
   const findTargets = async () => {
     const frames = await inPage(tabId, crawlTargets, [MAX_TARGETS]);
@@ -772,46 +1201,98 @@ async function crawlPage(entry, port) {
     }
     return list;
   };
-  let targets = crawl.videos ? await findTargets() : [];
-  for (let i = 0; i < targets.length && !crawl.stop; i++) {
-    const t = targets[i];
-    crawl.step = `Playing video ${i + 1} of ${targets.length}`;
-    await crawlSave();
-    const before = crawl.caught.length;
-    const got = () => crawl.caught.length > before;
-    let r = (await inPage(tabId, crawlClick, [t.id], [t.frameId]))[0]?.result || {};
-    if (r.link) { thumbs.add(r.link); continue; }
-    if (r.gone) continue;
-    crawl.clicked++;
-    for (let w = 0; w < CLICK_WAIT && !got(); w += 250) await sleep(250);
-    if (!got() && !(r.src || []).length) {  // the first click only showed the player: click it again
-      const again = (await inPage(tabId, crawlClick, [t.id], [t.frameId]))[0]?.result || {};
-      r = { ...again, src: [...(r.src || []), ...(again.src || [])] };
+  let total = 0, dry = 0;
+  while (crawl.videos && !crawl.stop) {
+    let targets = await findTargets();
+    for (let i = 0; i < targets.length && !crawl.stop && total < MAX_PAGE_TARGETS; i++) {
+      const t = targets[i];
+      crawl.step = `Playing video ${total + 1}${crawl.scroll === "end" ? "" : ` of ${targets.length}`}`;
+      await crawlSave();
+      await inPage(tabId, crawlDlMark);  // the download buttons showing now: the ones a click brings up are this video's
+      const before = crawl.caught.length;
+      const got = () => crawl.caught.length > before;
+      let r = await playTarget(tabId, t);
+      if (r.link) { thumbs.add(r.link); continue; }
+      if (r.gone) continue;
+      total++;
+      crawl.clicked++;
+      log.clicked++;
       for (let w = 0; w < CLICK_WAIT && !got(); w += 250) await sleep(250);
+      if (!got() && !(r.src || []).length) {  // the first click only showed the player: click it again
+        const again = await playTarget(tabId, t);
+        r = { ...again, src: [...(r.src || []), ...(again.src || [])], duration: again.duration || r.duration, blob: again.blob || r.blob };
+        for (let w = 0; w < CLICK_WAIT && !got(); w += 250) await sleep(250);
+      }
+      if (r.playing || got()) played = true;
+      const fromThis = [...crawl.caught.slice(before).map((i) => i.url), ...(r.src || [])];
+      for (const u of r.src || []) files.set(u, { url: u, kind: "video" });
+      if (r.duration) for (const u of fromThis) durations.set(u, r.duration);
+      if (!fromThis.length && !r.playing) log.nothing++;
+
+      // the site's own Download button for this video: the browser downloads it as it would for you
+      let leftPage = false, viaButton = false;
+      const short = r.duration && crawl.minSeconds && r.duration < crawl.minSeconds;
+      if (crawl.useButtons && !crawl.review && !short) {
+        const b = await siteButton(tabId, page, t);
+        leftPage = b.moved;
+        if (b.done) {
+          viaButton = true;
+          crawl.buttons++;
+          log.buttons++;
+          for (const u of fromThis) handled.add(u);
+        }
+      }
+      // nothing to download it from: record it while it plays, if you asked for that
+      if (crawl.record && !leftPage && !viaButton && !fromThis.length && r.blob) {
+        crawl.step = `Recording video ${total} (it plays in full)`;
+        await crawlSave();
+        const rec = await recordVideo(tabId, t.frameId, t.id, page, crawl.title || "video", crawl.recordMax);
+        if (rec.ok) { crawl.recorded++; log.recorded++; }
+        else log.failed.push({ url: page, why: `couldn't record: ${rec.error}` });
+      }
+      // a player (or a button) that took the tab to another page: note it, and come back
+      const now = await chrome.tabs.get(tabId).catch(() => null);
+      if (now && pageKey(now.url) !== pageKey(page)) {
+        await sleep(2500);
+        const own = videoPage(now.url);
+        if (own) files.set(own.url, { url: own.url, kind: "page" });
+        crawl.seen.add(pageKey(now.url));
+        await goTo(tabId, page);
+        leftPage = true;
+      }
+      if (leftPage) {  // the page was loaded again: what's still to do on it
+        await inPage(tabId, crawlScroll, [Math.min(budget, 25), true], [0]);
+        const fresh = await findTargets();
+        targets = [...targets.slice(0, i + 1), ...fresh.filter((f) => f.top > t.top - 2)];
+        continue;
+      }
+      await inPage(tabId, crawlPause);
+      await inPage(tabId, crawlDismiss, [], [t.frameId]);
     }
-    if (r.playing || got()) played = true;
-    for (const u of r.src || []) files.set(u, { url: u, kind: "video" });
-    // a player that opened a page of its own: note it, and come back
-    const now = await chrome.tabs.get(tabId).catch(() => null);
-    if (now && pageKey(now.url) !== pageKey(page)) {
-      await sleep(2500);
-      const own = videoPage(now.url);
-      if (own) files.set(own.url, { url: own.url, kind: "page" });
-      crawl.seen.add(pageKey(now.url));
-      await chrome.tabs.update(tabId, { url: page });
-      await sleep(500);
-      await waitLoaded(tabId);
-      await sleep(1500);
-      const fresh = await findTargets();
-      targets = [...targets.slice(0, i + 1), ...fresh.slice(i + 1)];
-      continue;
-    }
-    await inPage(tabId, crawlPause);
+    if (crawl.scroll !== "end" || total >= MAX_PAGE_TARGETS || used >= budget) break;
+    crawl.step = "Scrolling further down";
+    await crawlSave();
+    const s = (await first(inPage(tabId, crawlScroll, [Math.min(10, budget - used), false], [0]))) || {};
+    used += s.steps || 1;
+    if (!targets.length && !s.grew) { if (++dry >= 2 || s.atEnd) break; } else dry = 0;
   }
   if (crawl.videos) {
     const t = tabs.get(tabId);
     if (t?.played || t?.pieces) played = true;
   }
+  // a page with one video and its Download button somewhere else on the page
+  if (crawl.videos && crawl.useButtons && !crawl.review && !log.buttons && !crawl.stop && (total <= 1 || vp)) {
+    await inPage(tabId, crawlDlMark);
+    const b = await siteButton(tabId, page, null);
+    if (b.done) {
+      crawl.buttons++;
+      log.buttons++;
+      for (const i of crawl.caught) handled.add(i.url);
+      for (const u of files.keys()) handled.add(u);
+    }
+    if (b.moved) await goTo(tabId, page);
+  }
+  if (crawl.stop) return false;
 
   // 3. what the page's HTML names outright (video files; pictures if asked)
   crawl.step = "Collecting what was found";
@@ -825,50 +1306,131 @@ async function crawlPage(entry, port) {
   }
   if (crawl.pictures) {
     const found = (await scanTab(tabId)).items || [];
-    pictures = pickItems(found, { kind: "image", min: 300 });
+    pictures = pickItems(found, { kind: "image", min: crawl.minPicture });
   }
   // wait (briefly) for the playlists to be read, so DRM, live streams and quality levels are sorted out
   for (let w = 0; w < 5000 && crawl.caught.some((i) => i.manifest && !i.inspected); w += 250) await sleep(250);
 
-  // 4. send this page's finds to Grab, each video once for the whole crawl
+  // 4. download this page's finds, each video once for the whole crawl
   const fileList = [...files.values()].filter((f) => f.kind !== "page");
   const pages = [...files.values()].filter((f) => f.kind === "page");
-  let items = crawlResults({ caught: crawl.caught, files: fileList, pictures, page, played, videoPageUrl: vp?.url || "" });
+  let items = crawlResults({ caught: crawl.caught, files: fileList, pictures, page, played: played && !log.buttons, videoPageUrl: log.buttons ? "" : vp?.url || "" });
   for (const p of pages) if (!items.some((i) => i.url === p.url)) items.push({ url: p.url, kind: "page", name: "" });
+  const caughtBy = new Map(crawl.caught.map((i) => [i.url, i]));
   items = items.filter((i) => {
+    if (handled.has(i.url) || crawl.dlUrls.has(i.url)) return false;
+    if (!longEnough({ ...i, duration: caughtBy.get(i.url)?.duration }, crawl.minSeconds, durations)) { crawl.skipped++; log.skipped++; return false; }
     const k = autoKey(i.url);
     if (crawl.keys.has(k)) return false;
     crawl.keys.add(k);
     return true;
   });
   crawl.found += items.length;
-  if (items.length) {
-    crawl.step = `Sending ${items.length} to Grab`;
+  if (items.length && crawl.review) {
+    const { crawlReview = { items: [] } } = await chrome.storage.local.get("crawlReview");
+    crawlReview.items = [...(crawlReview.items || []), ...items.map((i) => ({ ...i, page, title: crawl.title, how: deliveryOf(i) }))].slice(0, 3000);
+    await chrome.storage.local.set({ crawlReview });
+    crawl.reviewed += items.length;
+    log.review += items.length;
+  } else if (items.length) {
+    crawl.step = `Downloading ${items.length}`;
     await crawlSave();
-    const p2 = (await findGrab(true)) || port;
-    const r = await addMany(p2, { page, title: tab.title || "", items, crawled: true });
-    if (r.ok) crawl.sent += r.added || 0;
-    else crawl.warn = `Some weren't sent: ${r.error}`;  // keep going: the next page may send fine
+    const r = await deliver({ page, title: crawl.title, items, folder: crawl.folder, port });
+    crawl.sent += r.grab;
+    crawl.downloads += r.browser;
+    log.grab += r.grab;
+    log.browser += r.browser;
+    if (r.error) crawl.warn = `Some weren't sent: ${r.error}`;  // keep going: the next page may send fine
   }
 
-  // 5. more pages: video thumbnails always (one level, they're this page's videos), other links when following
-  const add = (url, d) => {
+  // 5. more pages: video thumbnails always (one level, they're this page's videos), the next page of a list, other links when following
+  const add = (url, d, front = false) => {
     if (!followable(url, crawl.site) || crawl.seen.has(pageKey(url))) return;
     crawl.seen.add(pageKey(url));
-    crawl.queue.push({ url, depth: d });
+    crawl.queue[front ? "unshift" : "push"]({ url, depth: d });
   };
   const nextDepth = entry.depth + 1;
   if (nextDepth <= Math.max(1, crawl.depth)) for (const l of thumbs) add(l, nextDepth);
+  if (crawl.next) {
+    const next = await first(inPage(tabId, crawlNext, [], [0]));
+    if (next) add(next, entry.depth);
+  }
   if (crawl.follow && nextDepth <= crawl.depth) {
-    const links = (await inPage(tabId, crawlLinks, [], [0]))[0]?.result || [];
+    const links = (await first(inPage(tabId, crawlLinks, [], [0]))) || [];
     for (const l of links) add(l, nextDepth);
   }
-  if (!crawl.follow) crawl.maxPages = Math.max(crawl.maxPages, 1 + Math.min(thumbs.size, 200));
+  if (!crawl.follow) crawl.maxPages = Math.max(crawl.maxPages, crawl.pages + Math.min(crawl.queue.length, 200));
   await crawlSave();
+  return true;
+}
+
+/** How an item is downloaded: "browser" (a plain file, as the browser would) or "grab" (streams and pages). */
+function deliveryOf(i, browser = crawl.browser) {
+  return browser && (i.kind === "video" || i.kind === "image" || i.kind === "audio") && !/\.(m3u8|mpd)(\?|$)/i.test(i.url) ? "browser" : "grab";
+}
+
+/** Download a page's finds: plain files with the browser's own downloads, the rest through Grab (with the browser's cookies). */
+async function deliver({ page, title, items, folder, port, browser = crawl.browser }) {
+  const out = { browser: 0, grab: 0, error: "" };
+  const toGrab = [];
+  for (const i of items) {
+    if (deliveryOf(i, browser) === "browser") {
+      const r = await browserDownload(i.url, { page, title: i.name || title, folder });
+      if (r.ok) { if (!r.duplicate) out.browser++; continue; }
+      if (!r.refused) { noteFailed(page, i.url, r.error); continue; }  // empty, or a web page: Grab would get the same
+    }
+    toGrab.push(i);
+  }
+  if (toGrab.length) {
+    const p = (await findGrab(true)) || port;
+    if (!p) return { ...out, error: "Grab isn't running" };
+    const cookies = await cookiesFor(toGrab.filter((i) => i.kind !== "page").map((i) => i.url));
+    const r = await addMany(p, { page, title, items: toGrab, crawled: true, cookies });
+    if (r.ok) out.grab += r.added || 0;
+    else out.error = r.error;
+  }
+  return out;
+}
+
+/** "Download these" in the popup's review list: what you kept ticked, page by page. */
+async function crawlSendReview({ urls = [] }) {
+  const { crawlReview } = await chrome.storage.local.get("crawlReview");
+  const keep = new Set(urls);
+  const chosen = (crawlReview?.items || []).filter((i) => keep.has(i.url));
+  if (!chosen.length) return { ok: false, error: "Nothing ticked" };
+  const port = await findGrab(true);
+  const { crawlOptions = {} } = await chrome.storage.local.get("crawlOptions");
+  const opts = crawlSettings(crawlOptions);
+  const { grabDownloadsSub = "" } = await chrome.storage.local.get("grabDownloadsSub");
+  const folder = dlFolder(grabDownloadsSub, crawlReview.site || "crawl");
+  const byPage = new Map();
+  for (const i of chosen) byPage.set(i.page, [...(byPage.get(i.page) || []), i]);
+  const total = { browser: 0, grab: 0, error: "" };
+  for (const [page, list] of byPage) {
+    const r = await deliver({ page, title: list[0].title || "", items: list, folder, port, browser: opts.browser });
+    total.browser += r.browser;
+    total.grab += r.grab;
+    total.error ||= r.error;
+  }
+  await chrome.storage.local.remove("crawlReview");
+  return { ok: !total.error || total.browser + total.grab > 0, ...total };
+}
+
+/** Right-click → Crawl this page, and Alt+Shift+C: start with your last settings, or stop the one running. */
+async function crawlToggle(tab) {
+  if (!tab?.id) return;
+  const note = (text) => chrome.tabs.sendMessage(tab.id, { type: "grabNote", text }).catch(() => {});
+  if (crawl.running) {
+    crawl.stop = true;
+    return note("Stopping the crawl (Resume it from Grab's button)");
+  }
+  const r = await crawlStart({ tabId: tab.id });
+  note(r.ok ? "Crawling this page: keep it in front" : r.error);
+  if (!r.ok) flash(tab.id, false);
 }
 
 // handles for the end-to-end test (tests/test_extension_e2e.py), harmless otherwise
-globalThis.grabCatcher = { tabs, crawl, crawlStart, crawlStatus, send, quickDownload, hoverDownload, findGrab, shareLogins, stopSharing, maybeConnect, setAuto, autoStatus, flushPending, scanTab, sendMany,
+globalThis.grabCatcher = { tabs, crawl, crawlStart, crawlStatus, crawlSendReview, recordTab, crawlToggle, dbg, browserDownload, nameDownload, send, quickDownload, hoverDownload, findGrab, shareLogins, stopSharing, maybeConnect, setAuto, autoStatus, flushPending, scanTab, sendMany,
                            resetThrottle: () => { lastAttempt = 0; lastShare = 0; } };
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -876,11 +1438,13 @@ chrome.runtime.onInstalled.addListener(() => {
     chrome.contextMenus.create({ id: "grab-link", title: "Download link with Grab", contexts: ["link", "image"] });
     chrome.contextMenus.create({ id: "grab-media", title: "Download this video with Grab", contexts: ["video", "audio"] });
     chrome.contextMenus.create({ id: "grab-page", title: "Download this page with Grab", contexts: ["page"] });
+    chrome.contextMenus.create({ id: "grab-crawl", title: "Crawl this page with Grab (or stop the crawl)", contexts: ["page"] });
   });
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   await ready;
+  if (info.menuItemId === "grab-crawl") return crawlToggle(tab);
   const page = info.pageUrl || tab?.url || "";
   let url = info.menuItemId === "grab-page" ? page : (info.srcUrl || info.linkUrl || page);
   if (url.startsWith("blob:") || url.startsWith("data:")) {
@@ -903,6 +1467,7 @@ async function quickDownload(tab) {
 }
 chrome.commands.onCommand.addListener(async (command, tab) => {
   if (command === "download-page") return quickDownload(tab);
+  if (command === "crawl-page") return crawlToggle(tab || (await chrome.tabs.query({ active: true, currentWindow: true }))[0]);
   if (command !== "download-hovered") return;
   tab ||= (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
   if (tab) await hoverDownload(tab.id);

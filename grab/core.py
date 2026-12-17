@@ -46,6 +46,7 @@ from .extract import (
     extract_media,
     is_threads_url,
     missing_media_ext,
+    not_media_reason,
     resolve_file_host,
     strip_byte_range,
 )
@@ -110,14 +111,13 @@ def shared_logins_info() -> dict:
         return {}
 
 
-def save_shared_cookies(cookies: list[dict], sites: list[str], browser: str = "") -> int:
-    """Write the extension's cookies as a private Netscape cookies.txt (what yt-dlp / gallery-dl read)."""
-    d = state_dir() / "logins"
-    d.mkdir(parents=True, exist_ok=True)
-    os.chmod(d, 0o700)
-    lines = ["# Netscape HTTP Cookie File", "# Shared by the Grab browser extension. Private: readable by your user only.", ""]
+def _netscape_lines(cookies: list[dict], note: str) -> tuple[list[str], int]:
+    """chrome.cookies cookies as the lines of a Netscape cookies.txt, and how many there are."""
+    lines = ["# Netscape HTTP Cookie File", f"# {note}", ""]
     n = 0
-    for c in cookies:
+    for c in cookies if isinstance(cookies, list) else []:
+        if not isinstance(c, dict):
+            continue
         name, value, domain = str(c.get("name", "")), str(c.get("value", "")), str(c.get("domain", ""))
         if not name or not domain or any(ch in name + value + domain for ch in "\t\n\r"):
             continue
@@ -128,6 +128,38 @@ def save_shared_cookies(cookies: list[dict], sites: list[str], browser: str = ""
         lines.append("\t".join([prefix + dom, "FALSE" if host_only else "TRUE", str(c.get("path") or "/"),
                                 "TRUE" if c.get("secure") else "FALSE", str(exp), name, value]))
         n += 1
+    return lines, n
+
+
+def save_crawl_cookies(cookies: list[dict]) -> str:
+    """The browser's cookies for the files and streams of one crawled page (only their hosts), as a private
+    cookies.txt those downloads use, so they're fetched the way the browser fetched them. Deleted after 2 days."""
+    import tempfile
+    d = state_dir() / "logins"
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    for old in d.glob("crawl-*.txt"):
+        try:
+            if time.time() - old.stat().st_mtime > 2 * 86400:
+                old.unlink()
+        except OSError:
+            pass
+    lines, n = _netscape_lines(cookies[:2000] if isinstance(cookies, list) else [], "From a Grab crawl. Private: readable by your user only.")
+    if not n:
+        return ""
+    fd, path = tempfile.mkstemp(prefix="crawl-", suffix=".txt", dir=d)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o600)
+    return path
+
+
+def save_shared_cookies(cookies: list[dict], sites: list[str], browser: str = "") -> int:
+    """Write the extension's cookies as a private Netscape cookies.txt (what yt-dlp / gallery-dl read)."""
+    d = state_dir() / "logins"
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    lines, n = _netscape_lines(cookies, "Shared by the Grab browser extension. Private: readable by your user only.")
     tmp = d / "extension-cookies.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -2579,7 +2611,12 @@ def _write_http_stream(
                     job.progress = done * 100.0 / total
                     job.eta = int((total - done) / job.speed) if job.speed else None
         with open(tmp, "rb") as f:
-            ext = missing_media_ext(dest.name, f.read(512))   # a CDN link with no extension: name it by what it is
+            head = f.read(4096)
+        bad = not_media_reason(dest.name, head, done) if job.opts.filename else ""
+        if bad:  # a picked file that came back empty, or as an error message: fail, don't keep "video.mp4" of nothing
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(bad)
+        ext = missing_media_ext(dest.name, head[:512])   # a CDN link with no extension: name it by what it is
         if ext:
             dest = dest.with_name(f"{dest.name}.{ext}")
             if dest.exists():
