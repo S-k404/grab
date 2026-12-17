@@ -19,6 +19,7 @@ const vp = videoPage(page);
 let knownSite = "";  // set when Grab says it supports this site
 
 async function sendIt(btn, payload) {
+  showError("");
   btn.disabled = true;
   const old = btn.textContent;
   btn.textContent = "Sending…";
@@ -30,8 +31,16 @@ async function sendIt(btn, payload) {
     btn.textContent = "Failed";
     btn.classList.add("fail");
     btn.title = r?.error || "";
+    showError(r?.error || "Couldn't send it to Grab");
     setTimeout(() => { btn.textContent = old; btn.classList.remove("fail"); btn.disabled = false; }, 2500);
   }
+}
+
+// the reason, where you can read it (it stays until the next try)
+function showError(text) {
+  const e = $("#sendErr");
+  e.textContent = text;
+  e.hidden = !text;
 }
 
 $("#sendPage").onclick = (e) => sendIt(e.target, { url: page });
@@ -208,6 +217,7 @@ $("#getSel").onclick = async () => {
     b.classList.add("fail");
     b.title = r?.error || "";
     $("#ecount").textContent = r?.error || "Couldn't send to Grab";
+    showError(r?.error || "Couldn't send to Grab");
     setTimeout(countSel, 3000);
   }
 };
@@ -273,3 +283,49 @@ $("#shareOn").onchange = async (e) => {
 };
 showSharing();
 render();
+
+// an extension older than the one Grab ships: the browser keeps running the old files until it's reloaded
+const newer = (a, b) => {
+  const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return false;
+};
+ask({ type: "versions" }).then((v) => {
+  if (!v?.shipped || !newer(v.shipped, v.mine)) return;
+  $("#updateText").textContent = `Grab has a newer extension (${v.shipped}; this is ${v.mine}).`;
+  $("#update").hidden = false;
+}).catch(() => {});
+$("#reloadExt").onclick = () => chrome.runtime.reload();
+
+// crawl: play every video on this page (and the pages it links to, if you want) and send what it finds to Grab
+const crawlHost = grabMedia.siteOf(page);
+$("#cHost").textContent = crawlHost || "this site";
+$("#cFollow").onchange = () => { $("#cOpts").hidden = !$("#cFollow").checked; };
+$("#cStart").disabled = !page.startsWith("http");
+function showCrawl(c) {
+  const mine = c && c.tabId === tab?.id;
+  const running = !!c?.running;
+  $("#cStart").hidden = running && mine;
+  $("#cStart").disabled = running || !page.startsWith("http");
+  $("#cStop").hidden = !running;
+  if (!c?.began) return;
+  const parts = [`${c.pages} page${c.pages === 1 ? "" : "s"}`, `${c.clicked} played`, `${c.sent} sent to Grab`];
+  $("#crawlState").textContent = running ? "running" : "";
+  $("#cInfo").textContent = running
+    ? `${c.step}… ${parts.join(" · ")}${c.queued ? ` · ${c.queued} more pages waiting` : ""}${mine ? "" : " (in another tab)"}`
+    : `${c.step}. ${parts.join(" · ")}.${c.warn ? ` ${c.warn}` : ""}`;
+}
+$("#cStart").onclick = async () => {
+  if (!$("#cVideos").checked && !$("#cPics").checked) { $("#cInfo").textContent = "Tick Videos, Pictures or both."; return; }
+  $("#cStart").disabled = true;
+  const r = await ask({ type: "crawlStart", tabId: tab.id, follow: $("#cFollow").checked, depth: Number($("#cDepth").value),
+                        maxPages: Number($("#cMax").value), videos: $("#cVideos").checked, pictures: $("#cPics").checked });
+  if (!r?.ok) {
+    $("#cInfo").textContent = r?.error || "Couldn't start";
+    $("#cStart").disabled = false;
+  }
+  showCrawl(await ask({ type: "crawlStatus" }));
+};
+$("#cStop").onclick = () => ask({ type: "crawlStop" });
+ask({ type: "crawlStatus" }).then(showCrawl);
+chrome.storage.onChanged.addListener((changes, area) => { if (area === "session" && changes.crawl) showCrawl(changes.crawl.newValue); });

@@ -2,8 +2,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { pickItems, mergeScans } from "../browser-extension/scan.js";
-import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, totalSize, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey }
-  from "../browser-extension/detect.js";
+import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, totalSize, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey,
+         sniffable, sniffKind } from "../browser-extension/detect.js";
+import { followable, pageKey, crawlResults } from "../browser-extension/crawl.js";
 import "../browser-extension/media.js";  // globalThis.grabMedia (a classic script: only its pure helpers run here)
 const { redditUrl, buttonOn, postFromLinks, siteOf: mediaSiteOf } = globalThis.grabMedia;
 
@@ -253,4 +254,69 @@ test("a link to a picture file is told apart from a wiki's page about one", () =
   assert.ok(!isPicture("https://en.wikipedia.org/wiki/File:Name.jpg"));
   assert.ok(!isPicture("https://de.wikipedia.org/wiki/Datei:Name.png"));
   assert.ok(!isPicture("https://example.com/photo"));
+});
+
+test("a playlist named only in the query is found, and marked for checking", () => {
+  const r = classify(req("https://cdn.site.com/get?file=master.m3u8&sig=1", { "Content-Type": "application/octet-stream", "Content-Length": 900 }));
+  assert.equal(r?.kind, "HLS");
+  assert.ok(r.manifest && r.guessed);
+  assert.equal(classify(req("https://cdn.site.com/get?f=a.mpd", { "Content-Type": "text/plain" }))?.kind, "DASH");
+  assert.equal(classify(req("https://cdn.site.com/get?f=a.m3u8", { "Content-Type": "text/html" })), null);  // a page about it
+});
+
+test("a whole video the player fetch()es without saying its size is found", () => {
+  assert.equal(classify(req("https://cdn.site.com/v/abc.mp4", { "Content-Type": "video/mp4" }))?.kind, "MP4");
+  assert.equal(classify(req("https://cdn.site.com/v/abc", { "Content-Type": "video/mp4" })), null);         // no name: may be a piece
+  assert.equal(classify(req("https://cdn.site.com/v/abc.mp4", { "Content-Type": "video/mp4", "Content-Length": 500e3 })), null);  // small, fetched
+});
+
+test("responses that don't say what they are get opened to look for a playlist", () => {
+  const vague = (url, ct, len, extra = {}) => ({ ...req(url, { "Content-Type": ct, ...(len ? { "Content-Length": len } : {}) }), method: "GET", ...extra });
+  assert.ok(sniffable(vague("https://cdn.site.com/api/stream?id=4", "text/plain", 800)));
+  assert.ok(sniffable(vague("https://cdn.site.com/playlist", "application/octet-stream")));
+  assert.ok(sniffable(vague("https://cdn.site.com/m/manifest", "application/xml; charset=utf-8", 4000)));
+  assert.ok(!sniffable(vague("https://cdn.site.com/app.js", "text/plain", 800)));                      // a script
+  assert.ok(!sniffable(vague("https://cdn.site.com/api/data", "application/json", 800)));              // says what it is
+  assert.ok(!sniffable(vague("https://cdn.site.com/big", "application/octet-stream", 9e6)));           // too big for a playlist
+  assert.ok(!sniffable(vague("https://cdn.site.com/seg/index3.ts", "application/octet-stream", 800))); // a piece
+  assert.ok(!sniffable(vague("https://cdn.site.com/api", "text/plain", 800, { method: "POST" })));     // never re-sent
+  assert.ok(!sniffable(vague("https://cdn.site.com/x", "text/plain", 800, { type: "media" })));
+  assert.equal(sniffKind("#EXTM3U\n#EXT-X-VERSION:3\n"), "HLS");
+  assert.equal(sniffKind("\uFEFF  #EXTM3U\n"), "HLS");
+  assert.equal(sniffKind('<?xml version="1.0"?>\n<MPD xmlns="urn:mpeg:dash:schema:mpd:2011">'), "DASH");
+  assert.equal(sniffKind("hello"), "");
+});
+
+test("crawl: only pages on the same site, and never links that log you out or change things", () => {
+  assert.ok(followable("https://www.site.com/videos/2", "site.com"));
+  assert.ok(followable("https://cdn.site.com/watch?v=1", "site.com"));                   // a subdomain
+  assert.ok(!followable("https://other.com/videos/2", "site.com"));
+  assert.ok(!followable("https://notsite.com/x", "site.com"));
+  for (const bad of ["/logout", "/account/sign-out", "/user/delete?id=3", "/cart", "/settings/privacy", "/api/v1/list", "/x?action=like"]) {
+    assert.ok(!followable("https://site.com" + bad, "site.com"), bad);
+  }
+  assert.ok(!followable("https://site.com/pics/a.jpg", "site.com"));                     // a file, not a page
+  assert.ok(!followable("mailto:me@site.com", "site.com"));
+  assert.equal(pageKey("https://Site.com/videos/?utm_source=x#top"), pageKey("https://site.com/videos"));
+  assert.notEqual(pageKey("https://site.com/videos?page=2"), pageKey("https://site.com/videos?page=3"));
+});
+
+test("crawl: what one page sends to Grab", () => {
+  const caught = [
+    { url: "https://cdn.site.com/a/master.m3u8", manifest: true },
+    { url: "https://cdn.site.com/a/720.m3u8", manifest: true, hidden: true },     // a quality level of the one above
+    { url: "https://cdn.site.com/drm.mpd", manifest: true, drm: true },
+    { url: "https://cdn.site.com/live.m3u8", manifest: true, live: true },
+    { url: "https://cdn.site.com/sound.m4a", audio: true },
+    { url: "https://cdn.site.com/b.mp4" },
+  ];
+  const r = crawlResults({ caught, files: [{ url: "https://cdn.site.com/b.mp4" }, { url: "https://cdn.site.com/c.webm" }],
+                           pictures: [{ url: "https://img.site.com/p.jpg", name: "P" }], page: "https://site.com/v", played: true });
+  assert.deepEqual(r.map((i) => [i.url.split("/").pop(), i.kind]),
+                   [["master.m3u8", "stream"], ["b.mp4", "video"], ["c.webm", "video"], ["p.jpg", "image"]]);
+  // the page played video but no link showed up: Grab looks inside the page itself
+  assert.deepEqual(crawlResults({ page: "https://site.com/v", played: true }), [{ url: "https://site.com/v", kind: "page", name: "" }]);
+  assert.deepEqual(crawlResults({ page: "https://site.com/v", played: false }), []);
+  // a page Grab knows (YouTube, X...) goes as its link, first
+  assert.equal(crawlResults({ page: "https://x.com/a/status/1", videoPageUrl: "https://x.com/a/status/1" })[0].kind, "page");
 });

@@ -13,6 +13,11 @@
     <span id="conn" class="conn">checking…</span>
   </header>
 
+  <div id="update" class="update" hidden>
+    <span id="updateText"></span>
+    <button id="reloadExt" class="link">Reload it</button>
+  </div>
+
   <section class="page">
     <div class="ptitle" id="ptitle"></div>
     <div class="psub" id="psub"></div>
@@ -20,6 +25,7 @@
       <button id="sendPage" class="btn">Download this page</button>
       <button id="scanBtn" class="btn secondary" title="Every picture and video on this page, to pick from">Everything on page</button>
     </div>
+    <div class="err" id="sendErr" hidden></div>
   </section>
 
   <section id="everything" hidden>
@@ -42,6 +48,24 @@
       <span class="spacer"></span>
       <button class="btn" id="getSel">Download</button>
     </div>
+  </section>
+
+  <section class="crawl main">
+    <div class="shead"><span>Crawl</span><span id="crawlState"></span></div>
+    <div class="row">
+      <label class="sw"><input type="checkbox" id="cVideos" checked> Videos</label>
+      <label class="sw"><input type="checkbox" id="cPics"> Pictures</label>
+    </div>
+    <label class="sw"><input type="checkbox" id="cFollow"> <span>Also open the pages it links to on <b id="cHost">this site</b></span></label>
+    <div class="row" id="cOpts" hidden>
+      <label>Links deep <select id="cDepth"><option>1</option><option selected>2</option><option>3</option></select></label>
+      <label>Up to <select id="cMax"><option>10</option><option selected>30</option><option>100</option><option>300</option></select> pages</label>
+    </div>
+    <div class="row">
+      <button id="cStart" class="btn">Crawl and download</button>
+      <button id="cStop" class="btn secondary" hidden>Stop</button>
+    </div>
+    <div class="psub" id="cInfo">Plays every video on the page (clicking it, and again if it only opens the player) to catch its link, then sends it to Grab. Keep the tab in front while it runs.</div>
   </section>
 
   <section class="auto main">

@@ -4,11 +4,13 @@
 // where you turned auto-download on, every video the page plays. It also takes what the pages' own
 // "Grab" buttons (overlay.js, reddit.js) and the Alt+Shift+D hotkey ask for.
 
-import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey } from "./detect.js";
-import { scanPage, scanStreams, mergeScans } from "./scan.js";
+import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey, sniffable, sniffKind } from "./detect.js";
+import { scanPage, scanStreams, mergeScans, pickItems } from "./scan.js";
+import { crawlScroll, crawlTargets, crawlClick, crawlPause, crawlLinks, followable, pageKey, crawlResults } from "./crawl.js";
 import "./media.js";  // globalThis.grabMedia
 
-const GRAB_PORTS = [8765, 8766, 8767, 8768, 8769, 8770];
+// Grab takes the first free port from 8765 up (it tries 20)
+const GRAB_PORTS = Array.from({ length: 20 }, (_, i) => 8765 + i);
 const MAX_ITEMS = 40;
 
 // tabId -> {page, title, played, autoSent, items: [{url, kind, manifest, size, audio, maxHeight, duration, drm, live, hidden, inspected, time}]}
@@ -58,16 +60,35 @@ function tabState(tabId) {
 // ---------------------------------------------------------------- detection
 
 chrome.webRequest.onResponseStarted.addListener(
-  (d) => { onResponse(d).catch(() => {}); },
+  (d) => { onResponse(withTab(d)).catch(() => {}); },
   { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other", "object", "sub_frame"] },
   ["responseHeaders"],
 );
 
 const MAX_OTHER = 40;
+const MAX_SNIFFS = 30;  // per page: responses opened to see if they are a playlist
+
+// A request the page's own service worker made has no tab (tabId -1). It belongs to a tab showing that site:
+// the one in front if it does, else the one that opened a page there most recently.
+let frontTab = -1;
+chrome.tabs.onActivated.addListener(({ tabId }) => { frontTab = tabId; });
+function withTab(d) {
+  if (d.tabId >= 0 || !d.initiator || d.initiator === "null") return d;
+  let best = -1, when = -1;
+  for (const [id, t] of tabs) {
+    try {
+      if (new URL(t.page).origin !== d.initiator) continue;
+      const rank = id === frontTab ? Infinity : (t.opened || 0);
+      if (rank > when) { best = id; when = rank; }
+    } catch { /* no page yet */ }
+  }
+  return best < 0 ? d : { ...d, tabId: best };
+}
 
 async function onResponse(d) {
   if (d.tabId < 0) return;
-  const hit = classify(d);
+  let hit = classify(d);
+  if (!hit && sniffable(d)) hit = await sniff(d);
   const playing = loadsVideo(d);
   const why = hit ? null : explain(d);  // looked like media but wasn't offered: kept for "show everything the page loaded"
   if (!hit && !playing && !why) return;
@@ -84,12 +105,32 @@ async function onResponse(d) {
   }
   if (t.items.some((i) => i.url === d.url)) return;
   if (t.items.some((i) => i.variants?.includes(d.url))) return;  // a quality level of a stream we already have
-  const item = { url: d.url, kind: hit.kind, manifest: hit.manifest, size: hit.size, audio: hit.audio, direct: !!hit.direct, time: Date.now(), hidden: false };
+  const item = { url: d.url, kind: hit.kind, manifest: hit.manifest, size: hit.size, audio: hit.audio, direct: !!hit.direct,
+                 guessed: !!hit.guessed, time: Date.now(), hidden: false };
   t.items.push(item);
+  if (crawl.running && d.tabId === crawl.tabId) crawl.caught.push(item);  // the crawl keeps its own list: pages change under it
   if (t.items.length > MAX_ITEMS) t.items.splice(0, t.items.length - MAX_ITEMS);
   save(d.tabId);
   if (hit.manifest) await inspectManifest(d.tabId, item);
   scheduleAuto(d.tabId);
+}
+
+// A response that doesn't say what it is: open it and see if it's an HLS or DASH playlist.
+const sniffed = new Map();  // tabId -> how many this page
+async function sniff(d) {
+  const n = sniffed.get(d.tabId) || 0;
+  if (n >= MAX_SNIFFS) return null;
+  sniffed.set(d.tabId, n + 1);
+  try {
+    const r = await fetch(d.url, { credentials: "include", cache: "force-cache", signal: AbortSignal.timeout(6000) });
+    if (!r.ok) return null;
+    const reader = r.body?.getReader();
+    if (!reader) return null;
+    const { value } = await reader.read();  // the first bytes say it
+    reader.cancel().catch(() => {});
+    const kind = sniffKind(new TextDecoder().decode(value || new Uint8Array()));
+    return kind ? { kind, manifest: true, size: null, audio: false } : null;
+  } catch { return null; }
 }
 
 // Requests that looked like media but weren't offered. Pieces of a stream are only counted (a long video has hundreds).
@@ -122,6 +163,7 @@ async function readManifest(tabId, item) {
     if (!r.ok) return;
     text = (await r.text()).slice(0, 2_000_000);
   } catch { return; }  // some servers insist on the page as Referer; the download in Grab sends it
+  if (item.guessed && !sniffKind(text)) { item.hidden = true; return; }  // its link named a playlist, but it isn't one
   const t = tabs.get(tabId);
   if (!t) return;
   if (item.kind === "HLS") {
@@ -158,13 +200,22 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.url) {
     const t = tabState(tabId);
     // only a different page forgets what was found: "#t=30" or "#comments" is the same page, still playing the same video
-    if (t.page && withoutHash(t.page) !== withoutHash(info.url)) Object.assign(t, { items: [], other: [], pieces: 0, played: false, autoSent: 0 });
+    if (t.page && withoutHash(t.page) !== withoutHash(info.url)) {
+      Object.assign(t, { items: [], other: [], pieces: 0, played: false, autoSent: 0 });
+      sniffed.delete(tabId);
+    }
     t.page = info.url;
+    t.opened = Date.now();
     save(tabId);
   }
   if (info.title || tab.title) tabState(tabId).title = tab.title || info.title;
 });
-chrome.tabs.onRemoved.addListener((tabId) => { tabs.delete(tabId); chrome.storage.session.remove(`tab:${tabId}`); });
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabs.delete(tabId);
+  sniffed.delete(tabId);
+  chrome.storage.session.remove(`tab:${tabId}`);
+  if (crawl.running && crawl.tabId === tabId) crawl.stop = true;
+});
 
 // ---------------------------------------------------------------- sharing logins with Grab
 // Only these sites' cookies are ever read, and only sent to Grab on this Mac. That lets Grab download
@@ -251,33 +302,57 @@ chrome.cookies.onChanged.addListener(({ cookie }) => {
 
 // ---------------------------------------------------------------- talking to Grab
 
+async function ping(port) {
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/api/ext/ping`, { signal: AbortSignal.timeout(1500) });
+    const j = r.ok ? await r.json() : null;
+    return j?.app === "grab" ? j : null;
+  } catch { return null; }
+}
+
 async function findGrab(quiet = false) {
   const { ports } = await chrome.storage.local.get("ports");  // override (used by the automated tests)
-  for (const port of ports?.length ? ports : GRAB_PORTS) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/api/ext/ping`, { signal: AbortSignal.timeout(700) });
-      if (r.ok && (await r.json()).app === "grab") {
-        // remember Grab's private key, so even the grab:// fallback (Grab closed) downloads right away
-        if (!quiet) {
-          fetch(`http://127.0.0.1:${port}/api/ext/hello`, { method: "POST" }).then((h) => h.json())
-            .then((j) => j.key && chrome.storage.local.set({ grabKey: j.key })).catch(() => {});
-          shareLogins(port).catch(() => {});  // keep Grab's copy of your logins fresh (at most every 10 min)
-        }
-        flushPending(port).catch(() => {});
-        return port;
-      }
-    } catch { /* not this port */ }
+  const list = ports?.length ? ports : GRAB_PORTS;
+  const answers = await Promise.all(list.map(ping));  // all at once: a closed port answers instantly anyway
+  const i = answers.findIndex(Boolean);
+  if (i < 0) return null;
+  const port = list[i];
+  // the extension Grab ships, so the popup can say when this one is older
+  chrome.storage.local.set({ grabVersion: answers[i].version || "", grabExtension: answers[i].extension || "" }).catch(() => {});
+  // remember Grab's private key, so even the grab:// fallback (Grab closed) downloads right away
+  if (!quiet) {
+    fetch(`http://127.0.0.1:${port}/api/ext/hello`, { method: "POST" }).then((h) => h.json())
+      .then((j) => j.key && chrome.storage.local.set({ grabKey: j.key })).catch(() => {});
+    shareLogins(port).catch(() => {});  // keep Grab's copy of your logins fresh (at most every 10 min)
   }
-  return null;
+  flushPending(port).catch(() => {});
+  return port;
+}
+
+// What went wrong, in words you can act on (the raw message stays at the end for the details).
+function friendly(status, error) {
+  const e = String(error || "");
+  if (status === 403 || /forbidden/i.test(e)) {
+    return "Grab refused this extension. Load the extension folder from Grab's Settings, then reload it at brave://extensions";
+  }
+  if (/failed to fetch|networkerror|load failed|err_connection/i.test(e)) return "Couldn't reach Grab. Is it open?";
+  if (/timeout|timed out|aborted/i.test(e)) return "Grab didn't answer in time. Try again";
+  if (status && status >= 500) return `Grab hit an error (${status}). Try again, or see Grab's log`;
+  return e || (status ? `Grab said ${status}` : "Couldn't send it to Grab");
 }
 
 async function addToGrab(port, { url, page, title, now, auto, direct, once, kind }) {
-  const r = await fetch(`http://127.0.0.1:${port}/api/ext/add`, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url, page, title, now: !!now, auto: !!auto, direct: !!direct, once: !!once, kind, user_agent: navigator.userAgent }),
-  });
+  let r;
+  try {
+    r = await fetch(`http://127.0.0.1:${port}/api/ext/add`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(30000),
+      body: JSON.stringify({ url, page, title, now: !!now, auto: !!auto, direct: !!direct, once: !!once, kind, user_agent: navigator.userAgent }),
+    });
+  } catch (e) {
+    return { ok: false, error: friendly(0, e?.message || e) };
+  }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) return { ok: false, error: j.error || `Grab said ${r.status}` };
+  if (!r.ok) return { ok: false, error: friendly(r.status, j.error) };
   if (j.pick && j.open?.startsWith("/#pick=")) {  // a subreddit, profile, playlist...: you choose in Grab
     await chrome.tabs.create({ url: `http://127.0.0.1:${port}${j.open}`, active: true });
     return { ok: true, via: "pick" };
@@ -452,12 +527,22 @@ async function sendMany({ page, title, items }) {
   const port = await findGrab();
   if (!port) return { ok: false, error: "Grab isn't running. Open it, then try again." };
   await shareLogins(port).catch(() => {});
-  const r = await fetch(`http://127.0.0.1:${port}/api/ext/add_many`, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ page, title, items: items.map(({ url, kind }) => ({ url, kind })), user_agent: navigator.userAgent }),
-  });
+  return addMany(port, { page, title, items });
+}
+
+async function addMany(port, { page, title, items, crawled = false }) {
+  let r;
+  try {
+    r = await fetch(`http://127.0.0.1:${port}/api/ext/add_many`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(30000),
+      body: JSON.stringify({ page, title, crawled, items: items.map(({ url, kind, name }) => ({ url, kind, name, page })),
+                             user_agent: navigator.userAgent }),
+    });
+  } catch (e) {
+    return { ok: false, error: friendly(0, e?.message || e) };
+  }
   const j = await r.json().catch(() => ({}));
-  return r.ok ? { ok: true, added: j.added } : { ok: false, error: j.error || `Grab said ${r.status}` };
+  return r.ok ? { ok: true, added: j.added } : { ok: false, error: friendly(r.status, j.error) };
 }
 
 // ---------------------------------------------------------------- hover button, hotkey and Reddit buttons
@@ -563,13 +648,227 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     if (msg.type === "scanStreams") return scanTabStreams(msg.tabId);
     if (msg.type === "sendMany") return sendMany(msg);
     if (msg.type === "setAuto") return setAuto(msg);
+    if (msg.type === "crawlStart") return crawlStart(msg);
+    if (msg.type === "crawlStop") { crawl.stop = true; return { ok: true }; }
+    if (msg.type === "crawlStatus") return crawlStatus();
+    if (msg.type === "versions") {
+      await findGrab(true);
+      const { grabVersion = "", grabExtension = "" } = await chrome.storage.local.get(["grabVersion", "grabExtension"]);
+      return { mine: chrome.runtime.getManifest().version, grab: grabVersion, shipped: grabExtension };
+    }
     return {};
   })().then(reply, (e) => reply({ ok: false, error: String(e) }));
   return true;  // async reply
 });
 
+// ---------------------------------------------------------------- crawl
+// "Crawl" in the popup: in the tab you started it from, scroll the page so it loads everything, click every
+// video (twice when the first click only shows the player), catch the links that loads, and send each page's
+// finds to Grab. With "follow links" it then opens the pages this one links to on the same site, one by one,
+// up to the depth and page count you chose. It never clicks links: video thumbnails that link to their own
+// page are visited as pages instead. Stop it from the popup, or by closing the tab.
+
+const crawl = { running: false, tabId: -1, caught: [] };
+const CLICK_WAIT = 4000;       // after a click: how long to wait for the video's link to load
+const MAX_TARGETS = 80;        // things clicked per page
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function crawlSave() {
+  const { caught, queue, seen, keys, ...rest } = crawl;  // what the popup shows
+  await chrome.storage.session.set({ crawl: { ...rest, queued: queue?.length || 0 } }).catch(() => {});
+}
+
+async function crawlStatus() {
+  const { crawl: c } = await chrome.storage.session.get("crawl");
+  return c || { running: false };
+}
+
+// a worker restart ends a crawl (its state was in memory): say so instead of showing it as running forever
+const crawlReady = chrome.storage.session.get("crawl").then(({ crawl: c }) => {
+  if (c?.running) return chrome.storage.session.set({ crawl: { ...c, running: false, step: "Stopped: the browser paused the extension. Start it again to go on." } });
+}).catch(() => {});
+
+function inPage(tabId, func, args = [], frameIds) {
+  const target = frameIds ? { tabId, frameIds } : { tabId, allFrames: true };
+  return chrome.scripting.executeScript({ target, func, args }).catch(() => []);
+}
+
+async function waitLoaded(tabId, ms = 25000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) throw new Error("The crawl's tab was closed");
+    if (tab.status === "complete") return tab;
+    await sleep(300);
+  }
+  return chrome.tabs.get(tabId);
+}
+
+async function crawlStart({ tabId, follow = false, depth = 1, maxPages = 30, pictures = false, videos = true }) {
+  await crawlReady;
+  if (crawl.running) return { ok: false, error: "A crawl is already running" };
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || !/^https?:/i.test(tab.url || "")) return { ok: false, error: "Open a web page first" };
+  const port = await findGrab();
+  if (!port) return { ok: false, error: "Grab isn't running. Open it, then try again." };
+  Object.assign(crawl, {
+    running: true, stop: false, tabId, start: tab.url, site: siteOf(tab.url), follow: !!follow,
+    depth: follow ? Math.max(1, Math.min(5, Number(depth) || 1)) : 0, maxPages: follow ? Math.max(1, Math.min(1000, Number(maxPages) || 30)) : 1,
+    pictures: !!pictures, videos: videos !== false, queue: [{ url: tab.url, depth: 0 }], seen: new Set([pageKey(tab.url)]),
+    keys: new Set(), caught: [], pages: 0, found: 0, sent: 0, clicked: 0, current: tab.url, step: "Starting", error: "", warn: "", began: Date.now(), ended: 0,
+  });
+  await crawlSave();
+  crawlRun(port).catch((e) => { crawl.error = String(e?.message || e); }).finally(async () => {
+    crawl.running = false;
+    crawl.ended = Date.now();
+    crawl.step = crawl.error ? `Stopped: ${crawl.error}` : crawl.stop ? "Stopped" : "Done";
+    await crawlSave();
+    badge(tabId);
+  });
+  return { ok: true };
+}
+
+async function crawlRun(port) {
+  while (crawl.queue.length && !crawl.stop && crawl.pages < crawl.maxPages) {
+    const entry = crawl.queue.shift();
+    crawl.pages++;
+    await crawlPage(entry, port);
+  }
+}
+
+async function crawlPage(entry, port) {
+  const tabId = crawl.tabId;
+  crawl.current = entry.url;
+  crawl.step = "Opening the page";
+  await crawlSave();
+  let tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) throw new Error("The crawl's tab was closed");
+  if (pageKey(tab.url) !== pageKey(entry.url)) {
+    await chrome.tabs.update(tabId, { url: entry.url });
+    await sleep(500);
+  }
+  tab = await waitLoaded(tabId);
+  await sleep(1500);  // players set themselves up after the page loads
+  const page = tab.url;
+  crawl.seen.add(pageKey(page));
+  crawl.caught = [];
+  const files = new Map();      // plain video files the players named
+  let played = false;
+  const vp = videoPage(page);
+
+  // 1. scroll, so lazy lists load every video
+  crawl.step = "Scrolling through the page";
+  await crawlSave();
+  await inPage(tabId, crawlScroll, [25], [0]);
+
+  // 2. click every video, one at a time
+  const thumbs = new Set();
+  const findTargets = async () => {
+    const frames = await inPage(tabId, crawlTargets, [MAX_TARGETS]);
+    const list = [];
+    for (const f of frames) {
+      for (const t of f.result?.targets || []) list.push({ ...t, frameId: f.frameId });
+      for (const l of f.result?.links || []) thumbs.add(l);
+    }
+    return list;
+  };
+  let targets = crawl.videos ? await findTargets() : [];
+  for (let i = 0; i < targets.length && !crawl.stop; i++) {
+    const t = targets[i];
+    crawl.step = `Playing video ${i + 1} of ${targets.length}`;
+    await crawlSave();
+    const before = crawl.caught.length;
+    const got = () => crawl.caught.length > before;
+    let r = (await inPage(tabId, crawlClick, [t.id], [t.frameId]))[0]?.result || {};
+    if (r.link) { thumbs.add(r.link); continue; }
+    if (r.gone) continue;
+    crawl.clicked++;
+    for (let w = 0; w < CLICK_WAIT && !got(); w += 250) await sleep(250);
+    if (!got() && !(r.src || []).length) {  // the first click only showed the player: click it again
+      const again = (await inPage(tabId, crawlClick, [t.id], [t.frameId]))[0]?.result || {};
+      r = { ...again, src: [...(r.src || []), ...(again.src || [])] };
+      for (let w = 0; w < CLICK_WAIT && !got(); w += 250) await sleep(250);
+    }
+    if (r.playing || got()) played = true;
+    for (const u of r.src || []) files.set(u, { url: u, kind: "video" });
+    // a player that opened a page of its own: note it, and come back
+    const now = await chrome.tabs.get(tabId).catch(() => null);
+    if (now && pageKey(now.url) !== pageKey(page)) {
+      await sleep(2500);
+      const own = videoPage(now.url);
+      if (own) files.set(own.url, { url: own.url, kind: "page" });
+      crawl.seen.add(pageKey(now.url));
+      await chrome.tabs.update(tabId, { url: page });
+      await sleep(500);
+      await waitLoaded(tabId);
+      await sleep(1500);
+      const fresh = await findTargets();
+      targets = [...targets.slice(0, i + 1), ...fresh.slice(i + 1)];
+      continue;
+    }
+    await inPage(tabId, crawlPause);
+  }
+  if (crawl.videos) {
+    const t = tabs.get(tabId);
+    if (t?.played || t?.pieces) played = true;
+  }
+
+  // 3. what the page's HTML names outright (video files; pictures if asked)
+  crawl.step = "Collecting what was found";
+  await crawlSave();
+  let pictures = [];
+  const scans = await inPage(tabId, scanStreams);
+  for (const f of scans) {
+    for (const s of f.result || []) {
+      if (crawl.videos && s.url && !/^audio$/i.test(s.kind)) files.set(s.url, { url: s.url, kind: /HLS|DASH/.test(s.kind) ? "stream" : "video" });
+    }
+  }
+  if (crawl.pictures) {
+    const found = (await scanTab(tabId)).items || [];
+    pictures = pickItems(found, { kind: "image", min: 300 });
+  }
+  // wait (briefly) for the playlists to be read, so DRM, live streams and quality levels are sorted out
+  for (let w = 0; w < 5000 && crawl.caught.some((i) => i.manifest && !i.inspected); w += 250) await sleep(250);
+
+  // 4. send this page's finds to Grab, each video once for the whole crawl
+  const fileList = [...files.values()].filter((f) => f.kind !== "page");
+  const pages = [...files.values()].filter((f) => f.kind === "page");
+  let items = crawlResults({ caught: crawl.caught, files: fileList, pictures, page, played, videoPageUrl: vp?.url || "" });
+  for (const p of pages) if (!items.some((i) => i.url === p.url)) items.push({ url: p.url, kind: "page", name: "" });
+  items = items.filter((i) => {
+    const k = autoKey(i.url);
+    if (crawl.keys.has(k)) return false;
+    crawl.keys.add(k);
+    return true;
+  });
+  crawl.found += items.length;
+  if (items.length) {
+    crawl.step = `Sending ${items.length} to Grab`;
+    await crawlSave();
+    const p2 = (await findGrab(true)) || port;
+    const r = await addMany(p2, { page, title: tab.title || "", items, crawled: true });
+    if (r.ok) crawl.sent += r.added || 0;
+    else crawl.warn = `Some weren't sent: ${r.error}`;  // keep going: the next page may send fine
+  }
+
+  // 5. more pages: video thumbnails always (one level, they're this page's videos), other links when following
+  const add = (url, d) => {
+    if (!followable(url, crawl.site) || crawl.seen.has(pageKey(url))) return;
+    crawl.seen.add(pageKey(url));
+    crawl.queue.push({ url, depth: d });
+  };
+  const nextDepth = entry.depth + 1;
+  if (nextDepth <= Math.max(1, crawl.depth)) for (const l of thumbs) add(l, nextDepth);
+  if (crawl.follow && nextDepth <= crawl.depth) {
+    const links = (await inPage(tabId, crawlLinks, [], [0]))[0]?.result || [];
+    for (const l of links) add(l, nextDepth);
+  }
+  if (!crawl.follow) crawl.maxPages = Math.max(crawl.maxPages, 1 + Math.min(thumbs.size, 200));
+  await crawlSave();
+}
+
 // handles for the end-to-end test (tests/test_extension_e2e.py), harmless otherwise
-globalThis.grabCatcher = { tabs, send, quickDownload, hoverDownload, findGrab, shareLogins, stopSharing, maybeConnect, setAuto, autoStatus, flushPending, scanTab, sendMany,
+globalThis.grabCatcher = { tabs, crawl, crawlStart, crawlStatus, send, quickDownload, hoverDownload, findGrab, shareLogins, stopSharing, maybeConnect, setAuto, autoStatus, flushPending, scanTab, sendMany,
                            resetThrottle: () => { lastAttempt = 0; lastShare = 0; } };
 
 chrome.runtime.onInstalled.addListener(() => {

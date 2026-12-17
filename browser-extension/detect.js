@@ -64,6 +64,11 @@ export function classify({ url, type, statusCode, responseHeaders }) {
   for (const [re, kind] of MANIFEST_TYPES) if (re.test(ctype)) return { kind, manifest: true, size, audio: false };
   if (MANIFEST_EXT[ext] && !/text\/html/.test(ctype)) return { kind: MANIFEST_EXT[ext], manifest: true, size, audio: false };
   if (/\/manifest(\(format=[^)]*\))?$/i.test(new URL(url).pathname) && /\.ism/i.test(url)) return { kind: "Smooth", manifest: true, size, audio: false };
+  // a playlist named only in the query ("/get?file=master.m3u8"): the background reads it to make sure
+  const named = /\.(m3u8|mpd)(?=$|[&#;%])/i.exec(new URL(url).search);
+  if (named && !/html|json|javascript|css|^image\//.test(ctype)) {
+    return { kind: named[1].toLowerCase() === "mpd" ? "DASH" : "HLS", manifest: true, size, audio: false, guessed: true };
+  }
 
   if (SEGMENT_RE.test(url) || (SOFT_SEGMENT_RE.test(url) && (size === null || size < MAX_SOFT_SEGMENT))) return null;
   const isMediaType = /^(video|audio)\//.test(ctype) && !/mp2t/.test(ctype);
@@ -76,7 +81,9 @@ export function classify({ url, type, statusCode, responseHeaders }) {
   if (ctype && !isMediaType && !unlabelled && !/octet-stream|binary/.test(ctype)) return null;   // e.g. an .mp4 URL that returned HTML
   if (size !== null && size < MIN_PROGRESSIVE) return null;
   // <video src> requests are type "media"; players that fetch() whole files are fine too if big enough
-  if (type !== "media" && (size === null || size < MIN_FETCHED)) return null;
+  // a whole video file the player fetch()es in one go, without saying how big it is (streamed, chunked)
+  const wholeVideo = size === null && /^video\//.test(ctype) && /^(mp4|m4v|webm|mov|mkv)$/.test(extOf(url));
+  if (type !== "media" && !wholeVideo && (size === null || size < MIN_FETCHED)) return null;
   const audio = ctype.startsWith("audio/") || (!ctype.startsWith("video/") && AUDIO_EXT.has(ext));
   // no media extension in the link itself: Grab must be told it's a plain file (yt-dlp can't tell what it is)
   return { kind, manifest: false, size, audio, ...(MEDIA_EXT[extOf(url)] ? {} : { direct: true }) };
@@ -102,6 +109,33 @@ export function explain({ url, type, statusCode, responseHeaders }) {
   if (size !== null && size < MIN_PROGRESSIVE) return { why: "small", kind, size, direct };
   if (type !== "media" && (size === null || size < MIN_FETCHED)) return { why: "fetched", kind, size, direct };
   return null;
+}
+
+// Responses that don't say what they are (text/plain, octet-stream, plain XML) but may be a stream's playlist:
+// the background reads the first bytes to see. Video DownloadHelper does the same.
+const VAGUE_TYPE = /^(|text\/plain|text\/xml|application\/xml|application\/octet-stream|binary\/octet-stream|application\/binary|application\/x-mpegurl-text)$/;
+const NOT_PLAYLIST_EXT = /^(js|mjs|css|json|html?|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|wasm|map|rss|atom|mp4|m4s|m4v|webm|ts|aac|mp3|vtt|srt|key|zip|pdf)$/;
+const MAX_SNIFF = 1536 * 1024;
+
+/** Should this response be opened to see whether it's an HLS/DASH playlist? */
+export function sniffable({ url, method, type, statusCode, responseHeaders }) {
+  if ((method && method !== "GET") || !/^https?:/i.test(url) || (statusCode && statusCode >= 400)) return false;
+  if (type !== "xmlhttprequest" && type !== "other") return false;
+  let host = "";
+  try { host = new URL(url).hostname; } catch { return false; }
+  if (NATIVE_HOSTS.test(host) || AD_HOSTS.test(host) || SEGMENT_RE.test(url)) return false;
+  const ctype = header(responseHeaders, "content-type").toLowerCase().split(";")[0].trim();
+  if (!VAGUE_TYPE.test(ctype) || NOT_PLAYLIST_EXT.test(extOf(url))) return false;
+  const size = totalSize(responseHeaders);
+  return size === null || size <= MAX_SNIFF;
+}
+
+/** What a playlist's text says it is: "HLS", "DASH", or "" (not a playlist). */
+export function sniffKind(text) {
+  const head = String(text || "").slice(0, 4096).replace(/^\uFEFF/, "").trimStart();
+  if (head.startsWith("#EXTM3U")) return "HLS";
+  if (/<MPD[\s>]/.test(head)) return "DASH";
+  return "";
 }
 
 /** Parse an HLS playlist: master (variants with resolutions) or media (duration). */

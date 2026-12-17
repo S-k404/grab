@@ -211,11 +211,69 @@ setTimeout(() => document.querySelector("#feed").insertAdjacentHTML("beforeend",
 <img src="/files/pics/noext?format=png">
 <video src="/files/ep1.mp4" muted preload="metadata"></video>
 </body></html>""")
+    # for the extension's crawl: a long list of players that each need two clicks (the first only shows the
+    # player), one served as a playlist that calls itself text/plain, a lazy-loaded thumbnail linking to a video
+    # page, a link to follow, and a log-out link a crawl must never open
+    (root / "crawl.html").write_text("""<!doctype html><html><head><title>Crawl Me</title><style>
+body { margin: 0; padding: 16px; font: 14px sans-serif; }
+.video-player { width: 480px; height: 270px; background: #223; color: #fff; display: grid; place-items: center; margin-bottom: 700px; }
+.video-player video { width: 100%; height: 100%; }
+#more a { display: inline-block; position: relative; }
+</style></head><body>
+<a href="/logout">Log out</a> <a href="/page.html">About</a>
+<div class="video-player" data-start="file"><span>Episode one</span></div>
+<div class="video-player" data-start="vague"><span>Episode two</span></div>
+<div id="more"></div>
+<script>
+for (const box of document.querySelectorAll(".video-player")) {
+  box.addEventListener("click", () => {
+    box.dataset.clicks = String(Number(box.dataset.clicks || 0) + 1);
+    if (box.dataset.clicks === "1") { box.innerHTML = "<span>Player ready: click to play</span>"; return; }
+    if (box.dataset.clicks !== "2") return;
+    const v = document.createElement("video");
+    v.muted = true; v.playsInline = true;
+    box.replaceChildren(v);
+    if (box.dataset.start === "file") { v.src = "/files/clip.mp4"; v.play().catch(() => {}); }
+    else fetch("/vague/stream?id=2").then((r) => r.text()).then(() => fetch("/vague/index.m3u8"));
+  });
+}
+// the thumbnail only appears once you scroll to the end
+addEventListener("scroll", () => {
+  if (innerHeight + scrollY < document.documentElement.scrollHeight - 50 || document.querySelector("#more a")) return;
+  document.querySelector("#more").innerHTML = '<a href="/crawl_video.html"><img src="/files/pics/thumb.jpg" width="320" height="180"><span>0:03</span></a>';
+});
+</script></body></html>""")
+    (root / "crawl_video.html").write_text("""<!doctype html><html><head><title>Crawl Video Page</title><style>
+body { margin: 0; padding: 16px; } .wrap { position: relative; width: 480px; height: 270px; }
+video { width: 480px; height: 270px; background: #000; }
+.play-button { position: absolute; left: 200px; top: 95px; width: 80px; height: 80px; }
+</style></head><body><div class="wrap"><video id="v" muted playsinline></video>
+<button class="play-button" aria-label="Play">Play</button></div>
+<script>
+document.querySelector(".play-button").addEventListener("click", () => {
+  const v = document.getElementById("v");
+  v.src = "/files/vp9.webm"; v.play().catch(() => {});
+});
+</script></body></html>""")
+    # players that fetch through the page's own service worker (those requests belong to no tab), and one whose
+    # playlist link names the .m3u8 only in its query
+    (root / "sw.js").write_text("""self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener("message", () => { fetch("/files/hls/master.m3u8?from=worker").then((r) => r.text()); });""")
+    (root / "sw_page.html").write_text("""<!doctype html><html><head><title>Worker page</title></head><body>
+<script>navigator.serviceWorker.register("/sw.js").then(() => navigator.serviceWorker.ready).then((reg) => reg.active.postMessage("go"));</script>
+</body></html>""")
+    (root / "query.html").write_text("""<!doctype html><html><head><title>Query page</title></head><body>
+<script>fetch("/vague/stream?file=master.m3u8").then((r) => r.text());</script></body></html>""")
     return root
+
+
+SITE_HITS: list[str] = []  # every path the test site was asked for (the crawl test checks what it opened)
 
 
 class _Site(BaseHTTPRequestHandler):
     root: Path
+    hits: list = SITE_HITS
 
     def log_message(self, *_):
         pass
@@ -228,6 +286,7 @@ class _Site(BaseHTTPRequestHandler):
 
     def _serve(self, head=False):
         path = self.path.split("?")[0]
+        self.hits.append(path)
         mode = "normal"
         if path.startswith("/walled/"):  # looks like a picture, answers with a login page
             body = b"<!doctype html><html><body>Please log in</body></html>"
@@ -267,6 +326,10 @@ class _Site(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             path = "/files/" + path[len("/cookie-protected/"):]
+        vague = path.startswith("/vague/")
+        if vague:  # an HLS stream whose server calls everything text/plain, at a link that doesn't say m3u8
+            name = path[len("/vague/"):]
+            path = "/files/hls/" + ("master.m3u8" if name == "stream" else name)
         if path.startswith("/parts/"):  # a whole video whose name looks like a piece of one
             path = "/files/clip.mp4"
         octet = path.startswith("/octet/")
@@ -299,10 +362,12 @@ class _Site(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-        ctype = {".mp4": "video/mp4", ".mov": "video/quicktime", ".html": "text/html", ".m3u8": "application/vnd.apple.mpegurl",
+        ctype = {".js": "text/javascript", ".mp4": "video/mp4", ".mov": "video/quicktime", ".html": "text/html", ".m3u8": "application/vnd.apple.mpegurl",
                  ".ts": "video/mp2t", ".zip": "application/zip", ".png": "image/png", ".jpg": "image/jpeg"}.get(f.suffix, "application/octet-stream")
         if octet:
             ctype = "application/octet-stream"
+        if vague:
+            ctype = "text/plain"
         self.send_response(206 if rng else 200)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
@@ -328,7 +393,7 @@ class _Site(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="session")
 def site(media):
-    handler = type("Site", (_Site,), {"root": media})
+    handler = type("Site", (_Site,), {"root": media, "hits": SITE_HITS})
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
