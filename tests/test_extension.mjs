@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { pickItems, mergeScans } from "../browser-extension/scan.js";
 import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, totalSize, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey,
          sniffable, sniffKind } from "../browser-extension/detect.js";
-import { followable, pageKey, crawlResults, fileLike, cleanPart, dlPath, dlFolder, crawlSettings, longEnough } from "../browser-extension/crawl.js";
+import { followable, pageKey, crawlResults, fileLike, cleanPart, dlPath, dlFolder, crawlSettings, longEnough, pageList, parseEvery, everyText, dueChecks,
+         retryable } from "../browser-extension/crawl.js";
 import "../browser-extension/media.js";  // globalThis.grabMedia (a classic script: only its pure helpers run here)
 const { redditUrl, buttonOn, postFromLinks, siteOf: mediaSiteOf } = globalThis.grabMedia;
 
@@ -355,4 +356,50 @@ test("crawl: videos shorter than you asked for are skipped, unknown lengths are 
   assert.equal(longEnough({ url: "https://c/s.m3u8", kind: "stream", duration: 12 }, 30), false);
   assert.equal(longEnough({ url: "https://c/p.jpg", kind: "image" }, 30, d), true);
   assert.equal(longEnough({ url: "https://c/a.mp4", kind: "video" }, 0, d), true);
+});
+
+test("automation: the page links in what you paste, each once", () => {
+  const text = "videos:\nhttps://site.com/a\n  https://site.com/a/  (same)\nsee https://site.com/b?page=2, and https://other.org/x).\nnot-a-link";
+  assert.deepEqual(pageList(text), ["https://site.com/a", "https://site.com/b?page=2", "https://other.org/x"]);
+  assert.deepEqual(pageList(""), []);
+  assert.equal(pageList(Array.from({ length: 30 }, (_, i) => `https://s.com/${i}`).join(" "), 10).length, 10);
+});
+
+test("automation: how often, from what you type", () => {
+  assert.equal(parseEvery("6h"), 6);
+  assert.equal(parseEvery("30m"), 0.5);
+  assert.equal(parseEvery("2d"), 48);
+  assert.equal(parseEvery("1w"), 168);
+  assert.equal(parseEvery(24), 24);
+  assert.equal(parseEvery("1m"), 0.25);       // not more often than every quarter hour
+  assert.equal(parseEvery("99w"), 672);       // nor less often than every four weeks
+  assert.equal(parseEvery("soon"), 0);
+  assert.equal(parseEvery(-3), 0);
+  assert.equal(everyText(24), "every day");
+  assert.equal(everyText(6), "every 6 hours");
+  assert.equal(everyText(168), "every week");
+  assert.equal(everyText(0.5), "every 30 min");
+});
+
+test("automation: which pages are due for a check", () => {
+  const now = Date.UTC(2026, 11, 17, 12);
+  const h = 3600 * 1000;
+  const checks = [
+    { id: "a", url: "https://s.com/a", every: 6, last: now - 7 * h },
+    { id: "b", url: "https://s.com/b", every: 6, last: now - 1 * h },   // checked an hour ago
+    { id: "c", url: "https://s.com/c", every: 24, last: 0 },            // never checked
+    { id: "d", url: "https://s.com/d", every: 1, last: 0, on: false },  // turned off
+  ];
+  assert.deepEqual(dueChecks(checks, now).map((c) => c.id), ["c", "a"]);  // the oldest first
+  assert.deepEqual(dueChecks([], now), []);
+});
+
+test("automation: download errors worth another try", () => {
+  for (const e of ["NETWORK_FAILED", "NETWORK_TIMEOUT", "SERVER_FAILED", "network_disconnected"]) assert.ok(retryable(e), e);
+  for (const e of ["FILE_NO_SPACE", "SERVER_FORBIDDEN", "SERVER_BAD_CONTENT", "USER_CANCELED", "", undefined]) assert.ok(!retryable(e), e);
+});
+
+test("crawl: 'only new videos' is a setting like the others", () => {
+  assert.equal(crawlSettings({}).onlyNew, false);
+  assert.equal(crawlSettings({ onlyNew: 1 }).onlyNew, true);
 });

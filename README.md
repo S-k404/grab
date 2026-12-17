@@ -173,8 +173,12 @@ grab -i 1-20 https://youtube.com/@channel/videos   # first 20 videos of a channe
 grab -c chrome https://x.com/user/media            # use your logged-in Chrome cookies
 grab -m images https://reddit.com/r/wallpapers/top # force gallery-dl
 grab -r https://site.com/page "https://cdn.site.com/master.m3u8"   # raw stream that needs a Referer
+grab crawl https://site.com/videos    # crawl it in Brave with the Stream Catcher extension (see Automation)
+grab crawl -f pages.txt --every 1d    # check these pages every day, download only new videos
 grab --help
 ```
+
+`grab crawl` hands pages to the browser extension, for sites only a real browser can download from (click the video, then its Download button). Grab must be running and Brave open; the extension starts within a minute, in a window of its own. Its options: `--every 6h|1d|1w` (check again, only new videos), `--only-new`, `--next` (its next pages), `--follow DEPTH`, `--max-pages N`, `--to-the-end` (endless feeds), `--pictures`, `--min-seconds N`, `--list` and `--clear` (the pages still waiting), `--port`. Anything you leave out follows your crawl settings in the extension.
 
 Every option:
 
@@ -302,9 +306,22 @@ Use this for sites with no download button and that yt-dlp doesn't know. It does
   - *Show me the list before anything downloads*: the crawl only collects. When it's done, the popup lists what it found, all ticked; untick what you don't want and press *Download*. The site's own Download buttons aren't pressed in this mode.
   - *Crawl in a new window*: the crawl runs in a window of its own, so you can keep browsing in yours. Keep that window visible (not minimised or fully covered), or the page won't play.
   - *Record videos it finds no link for*: some players build the video from pieces they fetch themselves, so there's nothing to download. This records them while they play (muted, from the start, up to the length you choose), and Grab saves them as *"<page title> (recorded).webm"* in its folder for that site. It plays in real time, so a 5-minute video takes 5 minutes. DRM-protected video can't be recorded.
+  - *Skip videos an earlier crawl already downloaded*: crawls remember what they downloaded (the last 30,000), so going over a page again gets only what's new. A site's Download button for a video it already has is still pressed, but that download is stopped before it saves anything.
 - **Stop, Resume:** *Stop* (or closing the tab) stops it after saving where it was; *Resume* carries on from that page later, even after Brave restarts. *Forget it* drops it.
 - **The report:** *See what each page gave* opens a page listing every page crawled: videos played, downloaded with the site's button, in Brave or by Grab, recorded, skipped, and each failure with the reason.
 - **Keep the tab in front while it runs:** browsers don't play video in background tabs.
+
+**Automation:** crawls that run by themselves, one after another, each in a window of its own. Open it from the popup (*Automation ›*, under the crawl buttons).
+- **Crawl a list of pages:** paste page links (one per line, or any text with links in it) and press *Crawl them*. Each is crawled with your crawl settings, one after the other. A page already waiting isn't added twice.
+- **Check pages for new videos:** *Check for new videos* in the popup, or paste pages in the Automation page, with how often: every hour, 6 hours, day, week… The page is crawled at once, then again each time it's due, and only videos no crawl has downloaded before are downloaded. The page shows when each was checked, how many new videos it found, and when it's next due; change how often, check one now, turn it off or remove it there.
+- **From Grab or a terminal:** `grab crawl <page>` hands a page to the extension, which starts it within a minute (Brave must be open). `--every 6h` (or `1d`, `1w`) also adds it to the pages checked for new videos. See [CLI](#cli). Scripts can do the same with `POST /api/crawl` on Grab's local server.
+- **The line:** the Automation page shows what's running and what's waiting. *Pause the line* stops the crawl that's running (it stays resumable) and holds the rest; *Go on* carries on. Stopping a crawl of the line from the popup pauses the line too.
+- **Settings:**
+  - *Start scheduled checks only when I've been away from the computer* for N minutes, so a crawl window doesn't pop up while you work. Lists you paste always start right away. (A locked screen doesn't count as away: browsers don't play video then.)
+  - *Tell me when crawls are done*: a notice with how many videos were downloaded and failed; click it for the report. Scheduled checks that found nothing new stay quiet.
+  - *Try failed downloads again*: a download the connection or server broke off is tried twice more, from where it stopped when the site allows.
+  - *At most N downloads at once* (4 by default), so a page of 200 videos doesn't start 200 downloads.
+  - *Forget them* clears the list of videos crawls downloaded, so the next check downloads everything again.
 
 **Record this video** (in the popup, under the streams list) does the same recording for the video on the page you're looking at, until it ends (an hour at most).
 

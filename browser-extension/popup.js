@@ -1,5 +1,6 @@
 import { videoPage } from "./detect.js";
 import { pickItems } from "./scan.js";
+import { everyText, pageKey } from "./crawl.js";
 import "./media.js";  // globalThis.grabMedia
 
 const $ = (s) => document.querySelector(s);
@@ -303,7 +304,7 @@ const crawlHost = grabMedia.siteOf(page);
 $("#cHost").textContent = crawlHost || "this site";
 const web = page.startsWith("http");
 const OPTS = { cVideos: "videos", cPics: "pictures", cButtons: "buttons", cNext: "next", cFollow: "follow", cBrowser: "browser", cReal: "real",
-               cReview: "review", cWindow: "window", cRecord: "record", cDepth: "depth", cMax: "maxPages", cScroll: "scroll", cMinSec: "minSeconds",
+               cReview: "review", cWindow: "window", cRecord: "record", cDepth: "depth", cMax: "maxPages", cScroll: "scroll", cMinSec: "minSeconds", cNew: "onlyNew",
                cMinPic: "minPicture", cRecMax: "recordMax" };
 function readOpts() {
   const o = {};
@@ -352,6 +353,7 @@ function showCrawl(c) {
   if (c.recorded) parts.push(`${c.recorded} recorded`);
   if (c.reviewed) parts.push(`${c.reviewed} to check`);
   if (c.skipped) parts.push(`${c.skipped} too short`);
+  if (c.old) parts.push(`${c.old} already had`);
   if (c.failed) parts.push(`${c.failed} failed`);
   $("#crawlState").textContent = running ? (c.real ? "running · real clicks" : "running") : "";
   $("#cInfo").textContent = running
@@ -380,6 +382,19 @@ $("#cResume").onclick = async () => {
 };
 $("#cForget").onclick = async () => { await ask({ type: "crawlForget" }); refreshCrawl(); };
 $("#cReport").onclick = () => chrome.tabs.create({ url: chrome.runtime.getURL("report.html") });
+$("#cAuto").onclick = () => chrome.tabs.create({ url: chrome.runtime.getURL("auto.html") });
+$("#cCheck").disabled = !web;
+$("#cCheck").onclick = async () => {
+  $("#cCheck").disabled = true;
+  const r = await ask({ type: "checkAdd", urls: [page], every: Number($("#cEvery").value), opts: readOpts() });
+  $("#cCheckInfo").textContent = r?.ok ? `Checking it ${$("#cEvery").selectedOptions[0].textContent}, starting now in a window of its own. Only new videos download.`
+    : r?.error || "Couldn't add it";
+  $("#cCheck").disabled = false;
+};
+chrome.storage.local.get("crawlChecks").then(({ crawlChecks = [] }) => {
+  const c = crawlChecks.find((x) => pageKey(x.url) === pageKey(page));
+  if (c) $("#cCheckInfo").textContent = `Checked for new videos ${everyText(c.every)}${c.on === false ? " (turned off)" : ""}. Change it in Automation.`;
+});
 refreshCrawl();
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "session" && changes.crawl) refreshCrawl();

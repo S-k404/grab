@@ -242,6 +242,9 @@ def main(argv=None):
     if argv[:1] == ["watch"]:
         from .watch import cli as watch_cli
         return watch_cli(argv[1:])
+    if argv[:1] == ["crawl"]:
+        from .crawls import cli as crawl_cli
+        return crawl_cli(argv[1:])
     args = build_parser().parse_args(argv)
     if args.doctor:
         from .doctor import main as doctor_main

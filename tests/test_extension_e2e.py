@@ -1148,3 +1148,162 @@ def test_extension_shares_by_itself_when_pages_load(site, browser, grab_server, 
     assert sw.js("chrome.storage.local.get('shareError').then(r => r.shareError)") == ""
     b.close()
     sw.close()
+
+
+# ---------------------------------------------------------------- automation (auto.html)
+
+def _line_idle(sw, timeout=300):
+    """The line has run dry: nothing running, nothing waiting."""
+    def idle():
+        s = sw.js("grabCatcher.lineStatus()")
+        return s if not s["busy"] and not s["line"] else None
+    return _wait(idle, timeout, "the line of crawls to finish")
+
+
+def _videos(folder):
+    return sorted(f.name for f in folder.glob("*") if not f.name.endswith((".crdownload", ".part"))) if folder.is_dir() else []
+
+
+def test_a_pasted_list_of_pages_is_crawled_one_after_another_by_itself(site, browser, grab_server, tmp_path):
+    """The Automation page: paste two pages, press Crawl them, and each is crawled in a window of its own, one after
+    the other, with your crawl settings (which it leaves as they were), and a notice says when it's all done."""
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    sw.js("chrome.storage.local.set({crawlOptions: {next: false, window: false, review: false}})")
+    b, _ = _open_tab(dbg, sw, f"chrome-extension://{EXT_ID}/auto.html")
+    windows = sw.js("chrome.windows.getAll().then(ws => ws.length)")
+    pc = CDP(_wait(lambda: next((t for t in _targets(dbg) if t["url"].endswith("/auto.html") and t["type"] == "page"), None), 10, "the page")["webSocketDebuggerUrl"])
+    _wait(lambda: pc.js("document.body.dataset.ready") == "1", 10, "the automation page")
+    pc.js(f"document.querySelector('#listText').value = 'my pages:\\n{site}/dl.html\\n{site}/dl2.html\\n{site}/dl.html (again)'")
+    pc.js("document.querySelector('#listGo').click()")
+    _wait(lambda: "2 pages added" in pc.js("document.querySelector('#listMsg').textContent"), 10, "the pages to be added")
+    status = _wait(lambda: (lambda c: c if c.get("running") else None)(sw.js("grabCatcher.crawlStatus()")), 60, "the first crawl to start")
+    assert status["windowId"] and status["job"]["why"] == "list", status          # in a window of its own
+    _wait(lambda: "from your list" in pc.js("document.querySelector('#now').textContent") or None, 20, "the page to show it")
+    s = _line_idle(sw)
+    assert s["stats"] is None and not s["paused"], s
+    log = sw.js("chrome.storage.local.get('crawlLog').then(r => r.crawlLog)")
+    assert log["start"].endswith("/dl2.html"), log["start"]                      # the second one ran last, after the first
+    folder = tmp_path / "downloads" / "Grab" / "127.0.0.1"
+    want = {"Video 1.mp4", "Video 2.mp4", "Video 3-1080.mp4", "Video 4.mp4"}
+    _wait(lambda: want <= set(_videos(folder)), 30, "the videos from both pages")
+    assert not any("(1)" in n for n in _videos(folder)), _videos(folder)          # each once
+    assert sw.js("chrome.storage.local.get('crawlOptions').then(r => r.crawlOptions)")["window"] is False  # your settings stay yours
+    _wait(lambda: sw.js("chrome.windows.getAll().then(ws => ws.length)") == windows, 15, "the crawl windows to close")
+    notes = _wait(lambda: sw.js("chrome.notifications.getAll()") or None, 15, "the notice")
+    assert len(notes) == 1, notes
+    for c in (pc, b, sw):
+        c.close()
+
+
+def test_a_checked_page_downloads_only_its_new_videos_each_time(site, media, browser, grab_server, tmp_path):
+    """"Check for new videos": the page is crawled at once, then again later; the second time only the video that
+    was added since downloads (the others are known), and no more than one download runs at a time when asked."""
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    page = media / "channel.html"
+    tpl = "<!doctype html><html><head><title>My Channel</title></head><body>{}</body></html>"
+    vid = '<p><video src="/slow/{}.mp4" muted playsinline preload="metadata" width="320" height="240"></video></p>'
+    page.write_text(tpl.format(vid.format("ep1") + vid.format("ep2")))
+    sw.js("grabCatcher.setAutoPrefs({parallel: 1})")
+    sw.js("""globalThis.__most = 0; globalThis.__now = 0;
+      chrome.downloads.onCreated.addListener(() => { globalThis.__most = Math.max(globalThis.__most, ++globalThis.__now); });
+      chrome.downloads.onChanged.addListener((d) => { if (['complete', 'interrupted'].includes(d.state?.current)) globalThis.__now--; })""")
+    r = sw.js(f"grabCatcher.checkAdd({{urls: ['{site}/channel.html'], every: '1d', opts: {{buttons: false, real: false}}}})")
+    assert r["ok"] and r["added"] == 1, r
+    _line_idle(sw)
+    folder = tmp_path / "downloads" / "Grab" / "127.0.0.1"
+    assert _wait(lambda: (lambda v: v if len(v) == 2 else None)(_videos(folder)), 30, "both videos") == ["ep1.mp4", "ep2.mp4"]
+    check = sw.js("grabCatcher.lineStatus()")["checks"][0]
+    assert check["last"] and check["lastNew"] == 2 and check["every"] == 24, check
+    assert sw.js("globalThis.__most") == 1                                         # one at a time
+
+    # later: a new video on the page; the next check gets only that one
+    page.write_text(tpl.format(vid.format("ep3") + vid.format("ep1") + vid.format("ep2")))
+    assert sw.js(f"grabCatcher.lineHandle({{type: 'checkNow', id: {json.dumps(check['id'])}}})")["added"] == 1
+    _wait(lambda: sw.js("grabCatcher.crawl.running") or sw.js("grabCatcher.lineStatus()")["checks"][0]["last"] > check["last"], 30, "the check to start")
+    _line_idle(sw)
+    assert _wait(lambda: (lambda v: v if len(v) == 3 else None)(_videos(folder)), 30, "the new video") == ["ep1.mp4", "ep2.mp4", "ep3.mp4"]
+    status = sw.js("grabCatcher.crawlStatus()")
+    assert status["old"] >= 2, status                                              # the two it had were left alone
+    check = sw.js("grabCatcher.lineStatus()")["checks"][0]
+    assert check["lastNew"] == 1 and check["total"] == 3, check
+    assert sw.js("chrome.notifications.getAll()")                                 # it found something, so it says so
+    sw.close()
+
+
+def test_a_page_with_download_buttons_checked_again_downloads_nothing_twice(site, browser, grab_server, tmp_path):
+    """A checked page whose videos come from the site's Download buttons: the second check presses them again, but a
+    download it already has is stopped before it saves anything, and the line stays quiet about it."""
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    assert sw.js(f"grabCatcher.checkAdd({{urls: ['{site}/dl.html'], every: 6}})")["ok"]
+    _line_idle(sw)
+    folder = tmp_path / "downloads" / "Grab" / "127.0.0.1"
+    first = _wait(lambda: (lambda v: v if {"Video 1.mp4", "Video 2.mp4", "Video 3-1080.mp4"} <= set(v) else None)(_videos(folder)), 30, "the first check")
+    sw.js("chrome.notifications.getAll().then(ns => Promise.all(Object.keys(ns).map(id => chrome.notifications.clear(id))))")
+    check = sw.js("grabCatcher.lineStatus()")["checks"][0]
+    sw.js(f"grabCatcher.lineHandle({{type: 'checkNow', id: {json.dumps(check['id'])}}})")
+    _wait(lambda: sw.js("grabCatcher.lineStatus()")["checks"][0]["last"] > check["last"], 300, "the second check")
+    _line_idle(sw)
+    time.sleep(2)
+    assert _videos(folder) == first, (first, _videos(folder))                   # nothing new, no "Video 1 (1).mp4"
+    status = sw.js("grabCatcher.crawlStatus()")
+    assert status["old"] >= 3 and status["buttons"] >= 3, status                 # pressed, and stopped as known
+    assert sw.js("grabCatcher.lineStatus()")["checks"][0]["lastNew"] == 0
+    assert not sw.js("chrome.notifications.getAll()")                            # nothing new: no notice
+    assert not sw.js("chrome.downloads.search({state: 'in_progress'})")
+    sw.close()
+
+
+def test_grab_crawl_hands_pages_to_the_extension(site, browser, grab_server, tmp_path):
+    """`grab crawl <page>` in a terminal: Grab keeps it until the extension's next look (once a minute; here at
+    once), which crawls it; with --every the page also goes on the list of pages to check."""
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    run = lambda *a: subprocess.run([sys.executable, "-m", "grab.cli", "crawl", "--port", str(grab_port), *a], capture_output=True, text=True, timeout=60)
+    r = run(f"{site}/dl2.html")
+    assert r.returncode == 0 and "Handed 1 page" in r.stdout, r.stdout + r.stderr
+    r = run(f"{site}/dl.html", "--every", "12h")
+    assert r.returncode == 0, r.stdout + r.stderr
+    sw.js("grabCatcher.autoTick()")
+    s = sw.js("grabCatcher.lineStatus()")
+    assert [c["url"] for c in s["checks"]] == [f"{site}/dl.html"] and s["checks"][0]["every"] == 12, s["checks"]
+    with urllib.request.urlopen(f"http://127.0.0.1:{grab_port}/api/crawls") as resp:
+        assert json.load(resp)["tasks"] == []                                     # taken, so not handed over twice
+    _line_idle(sw)
+    folder = tmp_path / "downloads" / "Grab" / "127.0.0.1"
+    _wait(lambda: {"Video 1.mp4", "Video 2.mp4", "Video 3-1080.mp4", "Video 4.mp4"} <= set(_videos(folder)), 30, "both pages' videos")
+    sw.close()
+
+
+def test_failed_downloads_are_tried_again_and_scheduled_checks_can_wait_till_you_are_away(site, browser, grab_server, tmp_path):
+    """A download the server fails once (a 503) is tried again and saved whole. And with "only when I've been away",
+    a due check waits in the line (a pasted list would not)."""
+    from conftest import SITE_HITS
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    b, tab_id = _open_tab(dbg, sw, f"{site}/player.html")
+    SITE_HITS.clear()
+    folder = "Grab/retry"
+    r = sw.js(f"grabCatcher.browserDownload('{site}/flaky/ep1.mp4', {{page: '{site}/player.html', folder: '{folder}'}})")
+    assert r["ok"], r
+    saved = tmp_path / "downloads" / "Grab" / "retry" / "ep1.mp4"
+    _wait(lambda: saved.is_file() and saved.stat().st_size > 1000 and not list(saved.parent.glob("*.crdownload")), 40, "the download, tried again")
+    assert duration(saved) > 1
+    assert SITE_HITS.count("/flaky/ep1.mp4") >= 3, SITE_HITS                     # probe, the failed one, the retry...
+
+    sw.js("grabCatcher.setAutoPrefs({idleOnly: true, idleMinutes: 120})")
+    sw.js("chrome.storage.local.set({linePaused: false})")
+    sw.js(f"grabCatcher.lineAdd([{{url: '{site}/dl.html', why: 'check', checkId: 'x'}}])")
+    r = sw.js("grabCatcher.lineNext()")
+    assert r == {"ok": False, "why": "waiting till you're away"}, r
+    assert not sw.js("grabCatcher.crawl.running")
+    sw.js("grabCatcher.lineHandle({type: 'lineRemove', all: true})")
+    for c in (b, sw):
+        c.close()

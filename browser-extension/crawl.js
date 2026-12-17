@@ -641,12 +641,12 @@ export function dlFolder(downloadsSub, site) {
 /** The crawl's settings, from what you chose (saved, then this time's), kept to sane values. */
 export const CRAWL_DEFAULTS = {
   videos: true, pictures: false, buttons: true, browser: true, real: true, follow: false, depth: 2, maxPages: 30, next: false,
-  scroll: "normal", window: false, review: false, minSeconds: 0, minPicture: 300, record: false, recordMax: 300,
+  scroll: "normal", window: false, review: false, minSeconds: 0, minPicture: 300, record: false, recordMax: 300, onlyNew: false,
 };
 export function crawlSettings(...given) {
   const o = { ...CRAWL_DEFAULTS };
   for (const g of given) for (const [k, v] of Object.entries(g || {})) if (k in CRAWL_DEFAULTS && v !== undefined && v !== null) o[k] = v;
-  for (const k of ["videos", "pictures", "buttons", "browser", "real", "follow", "next", "window", "review", "record"]) o[k] = !!o[k];
+  for (const k of ["videos", "pictures", "buttons", "browser", "real", "follow", "next", "window", "review", "record", "onlyNew"]) o[k] = !!o[k];
   const num = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.round(n))) : d; };
   o.depth = num(o.depth, 1, 5, 2);
   o.maxPages = num(o.maxPages, 1, 1000, 30);
@@ -663,4 +663,50 @@ export function longEnough(item, minSeconds, durations = new Map()) {
   if (!minSeconds || item.kind === "image" || item.kind === "page") return true;
   const d = item.duration || durations.get(item.url) || 0;
   return !d || d >= minSeconds;
+}
+
+// ---------------------------------------------------------------- automation helpers
+
+/** The page links in what you pasted (one per line, or anything with links in it), each once, in order. */
+export function pageList(text, max = 500) {
+  const out = [], seen = new Set();
+  for (const m of String(text || "").matchAll(/https?:\/\/[^\s"'<>]+/gi)) {
+    const url = m[0].replace(/[),.;\]]+$/, "");
+    try { new URL(url); } catch { continue; }
+    const k = pageKey(url);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(url);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** "6h", "30m", "2d", "1w" or a number of hours -> hours (at least a quarter of an hour, at most four weeks); 0 if it can't tell. */
+export function parseEvery(v) {
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? Math.max(0.25, Math.min(672, v)) : 0;
+  const m = String(v || "").trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(m|min|mins|minutes?|h|hr|hrs|hours?|d|days?|w|weeks?)?$/);
+  if (!m) return 0;
+  const n = Number(m[1]), u = (m[2] || "h")[0];
+  return parseEvery(u === "m" ? n / 60 : u === "d" ? n * 24 : u === "w" ? n * 168 : n);
+}
+
+/** How often, said the way you'd say it. */
+export function everyText(hours) {
+  if (!hours) return "once";
+  if (hours < 1) return `every ${Math.round(hours * 60)} min`;
+  if (hours % 168 === 0) return hours === 168 ? "every week" : `every ${hours / 168} weeks`;
+  if (hours % 24 === 0) return hours === 24 ? "every day" : `every ${hours / 24} days`;
+  return hours === 1 ? "every hour" : `every ${hours} hours`;
+}
+
+/** The pages to check now: on, and never checked or last checked at least "every" hours ago. Oldest first. */
+export function dueChecks(checks, now = Date.now()) {
+  return (checks || []).filter((c) => c && c.on !== false && c.url && c.every > 0 && (!c.last || now - c.last >= c.every * 3600 * 1000 - 30000))
+    .sort((a, b) => (a.last || 0) - (b.last || 0));
+}
+
+/** Is it a download error worth trying again (the connection or the server, not a missing file, a full disk or a refusal)? */
+export function retryable(error) {
+  return /^(NETWORK_(FAILED|TIMEOUT|DISCONNECTED|SERVER_DOWN)|SERVER_(FAILED|NO_RANGE|CONTENT_LENGTH_MISMATCH)|FILE_TOO_SHORT|CRASH)$/i.test(String(error || ""));
 }

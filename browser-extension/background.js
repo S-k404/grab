@@ -7,7 +7,8 @@
 import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey, sniffable, sniffKind } from "./detect.js";
 import { scanPage, scanStreams, mergeScans, pickItems } from "./scan.js";
 import { crawlScroll, crawlTargets, crawlAim, crawlFrameAt, crawlPlay, crawlPause, crawlDismiss, crawlDlMark, crawlDownloads, crawlTap, crawlNext,
-         crawlLinks, crawlBiggestVideo, crawlRecord, followable, pageKey, crawlResults, fileLike, dlPath, dlFolder, crawlSettings, longEnough } from "./crawl.js";
+         crawlLinks, crawlBiggestVideo, crawlRecord, followable, pageKey, crawlResults, fileLike, dlPath, dlFolder, crawlSettings, longEnough,
+         pageList, parseEvery, dueChecks, retryable } from "./crawl.js";
 import "./media.js";  // globalThis.grabMedia
 
 // Grab takes the first free port from 8765 up (it tries 20)
@@ -215,7 +216,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   tabs.delete(tabId);
   sniffed.delete(tabId);
   chrome.storage.session.remove(`tab:${tabId}`);
-  if (crawl.running && crawl.tabId === tabId) crawl.stop = true;
+  if (crawl.running && crawl.tabId === tabId) Object.assign(crawl, { stop: true, stopBy: "its tab was closed" });
 });
 
 // ---------------------------------------------------------------- sharing logins with Grab
@@ -328,6 +329,7 @@ async function findGrab(quiet = false) {
     shareLogins(port).catch(() => {});  // keep Grab's copy of your logins fresh (at most every 10 min)
   }
   flushPending(port).catch(() => {});
+  if (answers[i].crawls > 0) pullGrabCrawls(port);  // crawls Grab was asked for (grab crawl …)
   return port;
 }
 
@@ -652,7 +654,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     if (msg.type === "setAuto") return setAuto(msg);
     if (msg.type === "crawlStart") return crawlStart(msg);
     if (msg.type === "crawlResume") return crawlStart({ tabId: msg.tabId, resume: true });
-    if (msg.type === "crawlStop") { crawl.stop = true; return { ok: true }; }
+    if (msg.type === "crawlStop") { if (crawl.running) Object.assign(crawl, { stop: true, stopBy: "you" }); return { ok: true }; }
     if (msg.type === "crawlForget") { await chrome.storage.local.remove("crawlResume"); return { ok: true }; }
     if (msg.type === "crawlStatus") return crawlStatus();
     if (msg.type === "crawlSendReview") return crawlSendReview(msg);
@@ -660,6 +662,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     if (msg.type === "recordTab") return recordTab(msg.tabId);
     if (msg.type === "recordStop") { for (const r of recordings.values()) r.stop = true; return { ok: true }; }
     if (msg.type === "recChunk") return recChunk(msg);
+    if (/^(line|check|autoPrefs|doneForget)/.test(msg.type || "")) return (await lineHandle(msg)) ?? {};
     if (msg.type === "versions") {
       await findGrab(true);
       const { grabVersion = "", grabExtension = "" } = await chrome.storage.local.get(["grabVersion", "grabExtension"]);
@@ -687,7 +690,7 @@ const MAX_PAGE_TARGETS = 1000; // things clicked on one page, "to the very end" 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const STATUS_KEYS = ["running", "tabId", "windowId", "site", "start", "current", "step", "pages", "found", "sent", "clicked", "downloads", "failed",
-                     "buttons", "recorded", "skipped", "reviewed", "real", "error", "warn", "began", "ended", "maxPages", "review"];
+                     "buttons", "recorded", "skipped", "reviewed", "real", "error", "warn", "began", "ended", "maxPages", "review", "old", "job", "stopBy"];
 async function crawlSave() {
   const status = Object.fromEntries(STATUS_KEYS.map((k) => [k, crawl[k]]));
   await chrome.storage.session.set({ crawl: { ...status, queued: crawl.queue?.length || 0 } }).catch(() => {});
@@ -709,10 +712,10 @@ const crawlReady = chrome.storage.session.get("crawl").then(({ crawl: c }) => {
 async function crawlKeep(current) {
   if (!crawl.opts) return;
   await chrome.storage.local.set({ crawlResume: {
-    opts: crawl.opts, site: crawl.site, start: crawl.start, began: crawl.began, windowId: crawl.windowId || 0,
+    opts: crawl.opts, site: crawl.site, start: crawl.start, began: crawl.began, windowId: crawl.windowId || 0, job: crawl.job || null,
     queue: current ? [current, ...crawl.queue] : crawl.queue, seen: [...crawl.seen].slice(-20000), keys: [...crawl.keys].slice(-20000),
     stats: { pages: crawl.pages - (current ? 1 : 0), found: crawl.found, sent: crawl.sent, clicked: crawl.clicked, downloads: crawl.downloads,
-             failed: crawl.failed, buttons: crawl.buttons, recorded: crawl.recorded, skipped: crawl.skipped },
+             failed: crawl.failed, buttons: crawl.buttons, recorded: crawl.recorded, skipped: crawl.skipped, old: crawl.old },
   } }).catch(() => {});
 }
 
@@ -816,7 +819,7 @@ async function playTarget(tabId, t) {
 
 const dlInfo = new Map();      // downloadId -> {url, page, title, folder, ruleId, fallback, site}
 const dlPending = new Map();   // url -> {page, title, folder}: our own downloads, until the browser gives them an id
-const dlWatch = { open: 0, started: 0 };  // a site's download button was just pressed: the next download is from it
+const dlWatch = { open: 0, started: 0, known: 0 };  // known: of those, ones an earlier crawl had (stopped)  // a site's download button was just pressed: the next download is from it
 let dlRule = 7000;
 
 async function crawlFolder() {
@@ -850,10 +853,11 @@ async function probe(url) {
 }
 
 /** Download a file with the browser's own downloads, as the page would (its cookies, the page as Referer). */
-async function browserDownload(url, { page = "", title = "", folder = "", fallback = true } = {}) {
+async function browserDownload(url, { page = "", title = "", folder = "", fallback = true, tries = 0 } = {}) {
   let host;
   try { host = new URL(url).hostname; } catch { return { ok: false, error: "not a link" }; }
-  if (crawl.dlUrls?.has(url)) return { ok: true, duplicate: true };
+  if (crawl.dlUrls?.has(url) && !tries) return { ok: true, duplicate: true };
+  await downloadSlot();
   const ruleId = ++dlRule;
   if (page) {
     await chrome.declarativeNetRequest.updateSessionRules({ addRules: [{
@@ -871,7 +875,7 @@ async function browserDownload(url, { page = "", title = "", folder = "", fallba
   dlPending.set(url, { page, title, folder });
   try {
     const id = await chrome.downloads.download({ url, conflictAction: "uniquify", saveAs: false });
-    dlInfo.set(id, { url, page, title, folder, ruleId, fallback, mine: true });
+    dlInfo.set(id, { url, page, title, folder, ruleId, fallback, mine: true, tries });
     return { ok: true, id };
   } catch (e) {
     dlPending.delete(url);
@@ -884,9 +888,18 @@ chrome.downloads.onCreated.addListener((item) => {
   if (dlInfo.has(item.id) || item.byExtensionId === chrome.runtime.id) return;
   // a download right after the crawl pressed a site's Download button is that video
   if (crawl.running && dlWatch.open && Date.now() - dlWatch.open < 20000) {
-    dlInfo.set(item.id, { url: item.url, page: crawl.current, title: crawl.title || "", folder: crawl.folder, site: true });
     dlWatch.started++;
     for (const u of [item.url, item.finalUrl]) if (u) crawl.dlUrls?.add(u);  // the page loading it isn't a new find
+    // "only new videos": one an earlier crawl downloaded is stopped before it saves anything
+    if (crawl.onlyNew && [item.url, item.finalUrl].some((u) => u && crawl.doneKeys?.has(autoKey(u)))) {
+      crawl.old = (crawl.old || 0) + 1;
+      dlWatch.known++;
+      const log = logFor(crawl.current);
+      if (log) log.old = (log.old || 0) + 1;
+      chrome.downloads.cancel(item.id).then(() => chrome.downloads.erase({ id: item.id })).catch(() => {});
+      return;
+    }
+    dlInfo.set(item.id, { url: item.url, page: crawl.current, title: crawl.title || "", folder: crawl.folder, site: true });
   }
 });
 
@@ -902,14 +915,33 @@ chrome.downloads.onChanged.addListener(async (d) => {
   const info = dlInfo.get(d.id);
   const state = d.state?.current;
   if (!info || (state !== "complete" && state !== "interrupted")) return;
+  const [item] = await chrome.downloads.search({ id: d.id }).catch(() => []);
+  // the connection or the server failed: try again a little later (twice at most), from where it stopped if it can
+  const error = item?.error || d.error?.current || "";
+  if (state === "interrupted" && retryable(error) && (info.tries || 0) < 2 && (await autoPrefs()).retry) {
+    info.tries = (info.tries || 0) + 1;
+    if (crawl.running) crawl.retried = (crawl.retried || 0) + 1;
+    await sleep(3000 * info.tries);
+    if (item?.canResume && await chrome.downloads.resume(d.id).then(() => true, () => false)) return;  // same download, same entry
+    dlInfo.delete(d.id);
+    if (info.ruleId) chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [info.ruleId] }).catch(() => {});
+    chrome.downloads.erase({ id: d.id }).catch(() => {});
+    const again = await browserDownload(item?.finalUrl || info.url, { page: info.page, title: info.title, folder: info.folder,
+                                                                    fallback: info.fallback ?? true, tries: info.tries });
+    if (again.ok) return;
+    if (crawl.running || crawl.ended) { noteFailed(info.page, info.url, `the download failed (${again.error})`); crawlLogSave(); crawlSave(); }
+    return;
+  }
   dlInfo.delete(d.id);
   if (info.ruleId) chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [info.ruleId] }).catch(() => {});
-  const [item] = await chrome.downloads.search({ id: d.id }).catch(() => []);
   let why = "";
   if (state === "interrupted") why = `the download failed (${String(item?.error || d.error?.current || "error").toLowerCase().replace(/_/g, " ")})`;
   else if (item && !item.fileSize && !item.bytesReceived) why = "the site sent an empty file";
   else if (item && /^(text\/html|application\/json|text\/plain)/.test(item.mime || "") && (item.fileSize || 0) < 2 << 20) why = "the site sent a web page instead of the file";
-  if (!why) return;
+  if (!why) {  // saved: a later crawl with "only new videos" leaves it alone
+    markDone([info.url, item?.url, item?.finalUrl]);
+    return;
+  }
   if (state === "complete" && item) chrome.downloads.removeFile(d.id).catch(() => {});  // don't leave an empty "video.mp4"
   if (crawl.running || crawl.ended) {
     crawl.failed = (crawl.failed || 0) + 1;
@@ -989,7 +1021,8 @@ async function siteButton(tabId, page, t) {
       noteFailed(page, c.href, r.error);
       continue;
     }
-    const startedBefore = dlWatch.started, popsBefore = popups.length;
+    await downloadSlot();
+    const startedBefore = dlWatch.started, knownBefore = dlWatch.known, popsBefore = popups.length;
     dlWatch.open = Date.now();
     const p = await press(tabId, c.frameId, c.dl, "data-grab-dl", true);
     if (p.gone) continue;
@@ -998,7 +1031,7 @@ async function siteButton(tabId, page, t) {
     let now = null;
     for (let w = 0; w < 6000; w += 250) {
       await sleep(250);
-      if (dlWatch.started > startedBefore) { crawl.downloads++; return { done: true, moved }; }
+      if (dlWatch.started > startedBefore) { if (dlWatch.known === knownBefore) crawl.downloads++; return { done: true, moved }; }
       if (popups.length > popsBefore) break;
       now = await chrome.tabs.get(tabId).catch(() => null);
       if (now && pageKey(now.url) !== pageKey(page) && w > 1000) break;
@@ -1086,21 +1119,30 @@ async function recordTab(tabId) {
 
 // ---- starting, stopping, resuming
 
+/**
+ * Start a crawl: in the tab msg.tabId (or a window of its own), or at msg.url in a window of its own (the
+ * automation line, msg.job), or go on with the one that was stopped (msg.resume).
+ */
+const CLOSED = /tab was closed/;
+let ending = false;  // a crawl has stopped but what comes after it (its note in the line, the next one) isn't done yet
 async function crawlStart(msg = {}) {
   await crawlReady;
   if (crawl.running) return { ok: false, error: "A crawl is already running" };
-  let tab = await chrome.tabs.get(msg.tabId).catch(() => null);
-  if (!tab || !/^https?:/i.test(tab.url || "")) return { ok: false, error: "Open a web page first" };
+  let tab = msg.tabId != null ? await chrome.tabs.get(msg.tabId).catch(() => null) : null;
   const port = await findGrab(true);
   const { crawlOptions = {}, crawlResume } = await chrome.storage.local.get(["crawlOptions", "crawlResume"]);
   const resume = msg.resume ? crawlResume : null;
   if (msg.resume && !resume?.queue?.length) return { ok: false, error: "Nothing to resume" };
-  const opts = crawlSettings(crawlOptions, resume?.opts, msg.resume ? {} : msg);
+  const opts = crawlSettings(crawlOptions, resume?.opts, msg.resume ? {} : msg.job ? msg.job.opts : msg);
+  const job = msg.job || resume?.job || null;
+  if (job) Object.assign(opts, { window: true, review: false });  // the line runs in a window of its own, and downloads
+  const from = msg.url || (resume ? resume.start : tab?.url) || "";  // the page you started it on
+  if (!/^https?:/i.test(from) || (!tab && !msg.url && !resume)) return { ok: false, error: "Open a web page first" };
   if (!port && !(opts.browser && opts.review === false)) return { ok: false, error: "Grab isn't running. Open it, then try again." };
-  if (!msg.resume) await chrome.storage.local.set({ crawlOptions: opts });
+  if (!msg.resume && !job) await chrome.storage.local.set({ crawlOptions: opts });
+  if (msg.resume && job) await chrome.storage.local.set({ linePaused: false });  // resuming the line's crawl carries the line on too
   let windowId = 0;
-  const from = tab.url;  // the page you started it on
-  if (opts.window) {  // a window of its own, so you can keep using yours (keep it visible: hidden pages don't play)
+  if (opts.window || !tab || !/^https?:/i.test(tab.url || "")) {  // a window of its own, so you can keep using yours (keep it visible: hidden pages don't play)
     // resuming: the window it had, if it's still open
     const old = resume?.windowId && await chrome.windows.get(resume.windowId, { populate: true }).catch(() => null);
     const w = old?.tabs?.length ? old : await chrome.windows.create({ url: resume?.queue?.[0]?.url || from, focused: true, width: 1100, height: 800 });
@@ -1111,31 +1153,36 @@ async function crawlStart(msg = {}) {
   const site = resume?.site || siteOf(from);
   const stats = resume?.stats || {};
   Object.assign(crawl, {
-    running: true, stop: false, tabId: tab.id, windowId, opts, start: resume?.start || from, site, ...opts,
+    running: true, stop: false, stopBy: "", tabId: tab.id, windowId, opts, start: resume?.start || from, site, ...opts,
     depth: opts.follow ? opts.depth : 0, maxPages: opts.follow || opts.next ? opts.maxPages : 1,
     queue: resume ? resume.queue : [{ url: from, depth: 0 }], seen: new Set(resume ? resume.seen : [pageKey(from)]),
     keys: new Set(resume?.keys || []), caught: [], log: resume ? (await chrome.storage.local.get("crawlLog")).crawlLog?.pages || [] : [],
     pages: stats.pages || 0, found: stats.found || 0, sent: stats.sent || 0, clicked: stats.clicked || 0, downloads: stats.downloads || 0,
     failed: stats.failed || 0, buttons: stats.buttons || 0, recorded: stats.recorded || 0, skipped: stats.skipped || 0, reviewed: 0,
     current: from, step: resume ? "Resuming" : "Starting", error: "", warn: "", began: resume?.began || Date.now(), ended: 0, title: "",
-    folder: "", real: false, useButtons: opts.buttons, dlUrls: new Set(),
+    folder: "", real: false, useButtons: opts.buttons, dlUrls: new Set(), job, old: stats.old || 0, retried: 0,
+    doneKeys: opts.onlyNew ? await doneKeys() : null,
   });
   if (resume) crawl.maxPages = Math.max(crawl.maxPages, crawl.pages + 1);
   crawl.folder = await crawlFolder();
   if (!resume && opts.review) await chrome.storage.local.set({ crawlReview: { began: crawl.began, site, items: [] } });
   if (opts.real) crawl.real = await dbgOn(tab.id);
   await crawlSave();
+  ending = true;
   crawlRun(port).catch((e) => { crawl.error = String(e?.message || e); }).finally(async () => {
     crawl.running = false;
     crawl.ended = Date.now();
-    crawl.step = crawl.error ? `Stopped: ${crawl.error}` : crawl.stop ? "Stopped" : "Done";
+    crawl.step = crawl.error ? `Stopped: ${crawl.error}` : crawl.stop ? (crawl.stopBy === "you" || !crawl.stopBy ? "Stopped" : `Stopped: ${crawl.stopBy}`) : "Done";
     await dbgOff();
-    if (crawl.stop || crawl.error) await crawlKeep(null);
+    // resumable when you stopped it (or closed its window); a crawl of the line that failed is noted, and the line goes on
+    if (crawl.stop || (crawl.error && (!crawl.job || CLOSED.test(crawl.error)))) await crawlKeep(null);
     else await chrome.storage.local.remove("crawlResume");
     await crawlLogSave();
     await crawlSave();
     badge(crawl.tabId);
     if (crawl.windowId && !crawl.stop && !crawl.error) chrome.windows.remove(crawl.windowId).catch(() => {});
+    await crawlEnded().catch(() => {});
+    ending = false;
   });
   return { ok: true };
 }
@@ -1176,7 +1223,7 @@ async function crawlPage(entry, port) {
   crawl.title = tab.title || "";
   crawl.seen.add(pageKey(page));
   crawl.caught = [];
-  const log = { url: page, title: crawl.title, clicked: 0, nothing: 0, buttons: 0, browser: 0, grab: 0, recorded: 0, skipped: 0, review: 0, failed: [] };
+  const log = { url: page, title: crawl.title, clicked: 0, nothing: 0, buttons: 0, browser: 0, grab: 0, recorded: 0, skipped: 0, review: 0, old: 0, failed: [] };
   crawl.log.push(log);
   const files = new Map();      // plain video files the players named
   const handled = new Set();    // links whose video the site's Download button already got
@@ -1323,6 +1370,7 @@ async function crawlPage(entry, port) {
     const k = autoKey(i.url);
     if (crawl.keys.has(k)) return false;
     crawl.keys.add(k);
+    if (crawl.onlyNew && i.kind !== "page" && crawl.doneKeys?.has(k)) { crawl.old++; log.old++; return false; }  // an earlier crawl got it
     return true;
   });
   crawl.found += items.length;
@@ -1386,7 +1434,7 @@ async function deliver({ page, title, items, folder, port, browser = crawl.brows
     if (!p) return { ...out, error: "Grab isn't running" };
     const cookies = await cookiesFor(toGrab.filter((i) => i.kind !== "page").map((i) => i.url));
     const r = await addMany(p, { page, title, items: toGrab, crawled: true, cookies });
-    if (r.ok) out.grab += r.added || 0;
+    if (r.ok) { out.grab += r.added || 0; markDone(toGrab.filter((i) => i.kind !== "page").map((i) => i.url)); }
     else out.error = r.error;
   }
   return out;
@@ -1421,7 +1469,7 @@ async function crawlToggle(tab) {
   if (!tab?.id) return;
   const note = (text) => chrome.tabs.sendMessage(tab.id, { type: "grabNote", text }).catch(() => {});
   if (crawl.running) {
-    crawl.stop = true;
+    Object.assign(crawl, { stop: true, stopBy: "you" });
     return note("Stopping the crawl (Resume it from Grab's button)");
   }
   const r = await crawlStart({ tabId: tab.id });
@@ -1429,8 +1477,356 @@ async function crawlToggle(tab) {
   if (!r.ok) flash(tab.id, false);
 }
 
+// ---------------------------------------------------------------- automation
+// The Automation page (auto.html) runs crawls by themselves, one after another, each in a window of its own:
+// a list of pages you paste, pages it checks again on a schedule for videos it hasn't downloaded yet, and
+// crawls Grab hands over (`grab crawl <link>` in a terminal, a script, a Shortcut). A timer looks every minute
+// for checks that are due and for Grab's crawls. Stopping a crawl pauses the line until you press Go on.
+
+const AUTO_PREFS = { idleOnly: false, idleMinutes: 5, notify: true, retry: true, fromGrab: true, parallel: 4 };
+const DONE_MAX = 30000;  // videos remembered as downloaded by a crawl (for "only new videos")
+const LINE_MAX = 1000, CHECKS_MAX = 200;
+
+async function autoPrefs() {
+  const { autoPrefs: p = {} } = await chrome.storage.local.get("autoPrefs");
+  const o = { ...AUTO_PREFS, ...p };
+  o.parallel = Math.max(1, Math.min(20, Math.round(Number(o.parallel)) || AUTO_PREFS.parallel));
+  o.idleMinutes = Math.max(1, Math.min(120, Math.round(Number(o.idleMinutes)) || AUTO_PREFS.idleMinutes));
+  return o;
+}
+async function setAutoPrefs(change = {}) {
+  const p = await autoPrefs();
+  for (const k of Object.keys(AUTO_PREFS)) if (change[k] !== undefined) p[k] = typeof AUTO_PREFS[k] === "boolean" ? !!change[k] : Number(change[k]);
+  await chrome.storage.local.set({ autoPrefs: p });
+  return autoPrefs();
+}
+
+// ---- what crawls downloaded, so a check later on gets only the new ones
+
+let doneCache = null, doneTimer = null;
+async function doneMap() {
+  if (!doneCache) doneCache = (await chrome.storage.local.get("crawlDone")).crawlDone || {};
+  return doneCache;
+}
+async function doneKeys() {
+  return new Set(Object.keys(await doneMap()));
+}
+async function markDone(urls) {
+  const m = await doneMap();
+  const now = Date.now();
+  for (const u of urls) {
+    if (!u || !/^https?:/i.test(u)) continue;
+    const k = autoKey(u);
+    m[k] = now;
+    crawl.doneKeys?.add(k);
+  }
+  clearTimeout(doneTimer);
+  doneTimer = setTimeout(() => {
+    const keys = Object.keys(m);
+    if (keys.length > DONE_MAX) keys.sort((a, b) => m[a] - m[b]).slice(0, keys.length - DONE_MAX).forEach((k) => delete m[k]);
+    chrome.storage.local.set({ crawlDone: m }).catch(() => {});
+  }, 500);
+}
+
+// ---- at most N of the crawl's own downloads at once (a page of 200 videos doesn't start 200 downloads)
+
+async function downloadSlot() {
+  const { parallel } = await autoPrefs();
+  const busy = () => [...dlInfo.values()].filter((i) => i.mine || i.site).length;
+  if (busy() < parallel) return;
+  const step = crawl.step;
+  for (let w = 0; w < 30 * 60 * 1000 && busy() >= parallel && !crawl.stop; w += 500) {
+    if (crawl.running && w === 1000) { crawl.step = `Waiting for a download to finish (${busy()} at once at most)`; crawlSave(); }
+    await sleep(500);
+  }
+  if (crawl.running && crawl.step !== step && !crawl.stop) crawl.step = step;
+}
+
+// ---- the line
+
+let lineLock = Promise.resolve();
+function withLine(fn) {
+  const p = lineLock.then(fn);
+  lineLock = p.catch(() => {});
+  return p;
+}
+const newId = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+
+/** Put pages in the line: [{url, opts, why: "list" | "check" | "grab", checkId}]. A page already waiting isn't added twice. */
+async function lineAdd(list) {
+  return withLine(async () => {
+    const { crawlLine = [] } = await chrome.storage.local.get("crawlLine");
+    let added = 0;
+    for (const j of list) {
+      if (!/^https?:\/\//i.test(j.url || "")) continue;
+      if (crawlLine.some((x) => pageKey(x.url) === pageKey(j.url))) continue;
+      if (j.checkId && crawl.running && crawl.job?.checkId === j.checkId) continue;  // being checked right now
+      if (crawlLine.length >= LINE_MAX) break;
+      crawlLine.push({ id: newId(), url: j.url, opts: j.opts || {}, why: j.why || "list", checkId: j.checkId || "", added: Date.now() });
+      added++;
+    }
+    await chrome.storage.local.set({ crawlLine });
+    return added;
+  });
+}
+
+let starting = false;
+/** Start the next crawl in the line, unless one is running, the line is paused, or (scheduled ones) you're not away. */
+async function lineNext() {
+  if (starting) return { ok: false, why: "starting" };
+  starting = true;
+  try {
+    await crawlReady;
+    if (crawl.running) return { ok: false, why: "running" };
+    const { crawlLine = [], linePaused = false } = await chrome.storage.local.get(["crawlLine", "linePaused"]);
+    if (linePaused) return { ok: false, why: "paused" };
+    // a crawl of the line the browser cut short (it paused the extension): that one goes on first, twice at most
+    const { crawlResume } = await chrome.storage.local.get("crawlResume");
+    if (crawlResume?.job && crawlResume.queue?.length) {
+      if ((crawlResume.job.resumes || 0) < 2) {
+        crawlResume.job.resumes = (crawlResume.job.resumes || 0) + 1;
+        await chrome.storage.local.set({ crawlResume });
+        return crawlStart({ resume: true });
+      }
+      await chrome.storage.local.remove("crawlResume");
+    }
+    if (!crawlLine.length) return { ok: false, why: "empty" };
+    const prefs = await autoPrefs();
+    const away = !prefs.idleOnly || (await chrome.idle.queryState(prefs.idleMinutes * 60).catch(() => "active")) === "idle";
+    const job = crawlLine.find((j) => j.why === "list" || away);  // the pages you listed go now; the rest wait till you're away, if you asked
+    if (!job) return { ok: false, why: "waiting till you're away" };
+    await withLine(async () => {
+      const { crawlLine: now = [] } = await chrome.storage.local.get("crawlLine");
+      await chrome.storage.local.set({ crawlLine: now.filter((j) => j.id !== job.id) });
+    });
+    // a crawl you stopped yourself stays resumable: it's put aside while the line runs, and comes back after
+    const { crawlResumeHeld } = await chrome.storage.local.get("crawlResumeHeld");
+    if (crawlResume?.queue?.length && !crawlResume.job && !crawlResumeHeld) await chrome.storage.local.set({ crawlResumeHeld: crawlResume });
+    const { lineStats } = await chrome.storage.local.get("lineStats");
+    if (!lineStats) await chrome.storage.local.set({ lineStats: { began: Date.now(), crawls: 0, pages: 0, got: 0, old: 0, failed: 0, errors: [], kinds: [] } });
+    const r = await crawlStart({ url: job.url, job });
+    if (!r.ok) {
+      await lineNote(job, { error: r.error });
+      setTimeout(() => lineNext(), 1500);
+    }
+    return r;
+  } finally {
+    starting = false;
+  }
+}
+
+/** Add what one crawl of the line did to the line's totals (for the notice at the end), and to its check. */
+async function lineNote(job, { pages = 0, got = 0, old = 0, failed = 0, error = "" }) {
+  const { lineStats: st = { began: Date.now(), crawls: 0, pages: 0, got: 0, old: 0, failed: 0, errors: [], kinds: [] } } = await chrome.storage.local.get("lineStats");
+  Object.assign(st, { crawls: st.crawls + 1, pages: st.pages + pages, got: st.got + got, old: st.old + old, failed: st.failed + failed });
+  if (error) st.errors = [...(st.errors || []), `${job.url}: ${error}`].slice(-20);
+  if (!st.kinds.includes(job.why)) st.kinds.push(job.why);
+  await chrome.storage.local.set({ lineStats: st });
+  if (job.checkId) {
+    await withLine(async () => {
+      const { crawlChecks = [] } = await chrome.storage.local.get("crawlChecks");
+      const c = crawlChecks.find((x) => x.id === job.checkId);
+      if (!c) return;
+      Object.assign(c, { last: Date.now(), lastNew: got, total: (c.total || 0) + got, lastError: error || "" });
+      await chrome.storage.local.set({ crawlChecks });
+    });
+  }
+}
+
+/** A crawl ended (any crawl): count it, start the next in the line, or say it's all done. */
+async function crawlEnded() {
+  const job = crawl.job;
+  const got = (crawl.downloads || 0) + (crawl.sent || 0) + (crawl.recorded || 0);
+  if (crawl.stop || CLOSED.test(crawl.error || "")) {  // you stopped it: the line waits for you
+    if (job) await chrome.storage.local.set({ linePaused: true });
+    return;
+  }
+  if (job) await lineNote(job, { pages: crawl.pages, got, old: crawl.old || 0, failed: crawl.failed || 0, error: crawl.error });
+  // a crawl you'd stopped yourself, put aside while the line ran, can be resumed again
+  const { crawlResume, crawlResumeHeld, crawlLine = [], lineStats } = await chrome.storage.local.get(["crawlResume", "crawlResumeHeld", "crawlLine", "lineStats"]);
+  if (crawlResumeHeld && !crawlResume) await chrome.storage.local.set({ crawlResume: crawlResumeHeld });
+  if (crawlResumeHeld && (!crawlResume || crawlResume.began === crawlResumeHeld.began)) await chrome.storage.local.remove("crawlResumeHeld");
+  if (crawlLine.length) {
+    setTimeout(() => lineNext(), 1500);
+    return;
+  }
+  const prefs = await autoPrefs();
+  if (lineStats) {
+    await chrome.storage.local.remove("lineStats");
+    // scheduled checks that found nothing new stay quiet
+    const quiet = lineStats.kinds.every((k) => k === "check") && !lineStats.got && !lineStats.failed && !lineStats.errors.length;
+    if (prefs.notify && !quiet) {
+      const n = (k, one, many = one + "s") => `${k} ${k === 1 ? one : many}`;
+      const parts = [`${n(lineStats.got, "video")} downloaded`];
+      if (lineStats.old) parts.push(`${lineStats.old} already had`);
+      if (lineStats.failed) parts.push(`${lineStats.failed} failed`);
+      notify(`Grab: ${n(lineStats.crawls, "crawl")} done`, parts.join(" · ") + (lineStats.errors.length ? `. ${lineStats.errors[0]}` : ""));
+    }
+  } else if (!job && prefs.notify && crawl.began && Date.now() - crawl.began > 15000) {  // a crawl you started yourself
+    const parts = [`${got} downloaded`];
+    if (crawl.reviewed) parts.push(`${crawl.reviewed} to check in the list`);
+    if (crawl.old) parts.push(`${crawl.old} already had`);
+    if (crawl.failed) parts.push(`${crawl.failed} failed`);
+    notify(crawl.error ? "Grab: the crawl stopped" : "Grab: crawl done", (crawl.error ? `${crawl.error}. ` : "") + parts.join(" · "));
+  }
+}
+
+function notify(title, message) {
+  chrome.notifications?.create(`grab-${Date.now()}`, { type: "basic", iconUrl: "icons/icon128.png", title, message: String(message).slice(0, 300), priority: 0 })
+    .catch?.(() => {});
+}
+chrome.notifications?.onClicked.addListener((id) => {
+  if (!id.startsWith("grab-")) return;
+  chrome.tabs.create({ url: chrome.runtime.getURL("report.html") }).catch(() => {});
+  chrome.notifications.clear(id).catch(() => {});
+});
+
+// ---- pages checked on a schedule
+
+/** Check these pages every `every` hours (a number, or "6h", "1d"…); a page already on the list gets the new interval. */
+async function checkAdd({ urls = [], text = "", every = 24, opts = {}, now = true }) {
+  const hours = parseEvery(every);
+  if (!hours) return { ok: false, error: "How often? (for example 6h, 1d or 1w)" };
+  const list = [...urls, ...pageList(text)].filter((u) => /^https?:\/\//i.test(u || ""));
+  if (!list.length) return { ok: false, error: "No page links in that" };
+  const added = await withLine(async () => {
+    const { crawlChecks = [] } = await chrome.storage.local.get("crawlChecks");
+    const out = [];
+    for (const url of list) {
+      let c = crawlChecks.find((x) => pageKey(x.url) === pageKey(url));
+      if (c) Object.assign(c, { every: hours, on: true, opts: { ...c.opts, ...crawlOptsOnly(opts) } });
+      else {
+        if (crawlChecks.length >= CHECKS_MAX) break;
+        c = { id: newId(), url, every: hours, on: true, opts: crawlOptsOnly(opts), added: Date.now(), last: 0, lastNew: 0, total: 0, site: siteOf(url) };
+        crawlChecks.push(c);
+      }
+      out.push(c);
+    }
+    await chrome.storage.local.set({ crawlChecks });
+    return out;
+  });
+  if (now) {
+    await lineAdd(added.map((c) => ({ url: c.url, opts: { ...c.opts, onlyNew: true }, why: "check", checkId: c.id })));
+    lineNext();
+  }
+  return { ok: true, added: added.length };
+}
+function crawlOptsOnly(o = {}) {
+  const keep = ["videos", "pictures", "buttons", "browser", "real", "follow", "depth", "maxPages", "next", "scroll", "minSeconds", "minPicture", "record",
+                "recordMax", "onlyNew"];
+  return Object.fromEntries(keep.filter((k) => o[k] !== undefined && o[k] !== null).map((k) => [k, o[k]]));
+}
+async function checkSet({ id, every, on, remove }) {
+  return withLine(async () => {
+    const { crawlChecks = [] } = await chrome.storage.local.get("crawlChecks");
+    const c = crawlChecks.find((x) => x.id === id);
+    if (!c) return { ok: false, error: "No such page" };
+    if (remove) crawlChecks.splice(crawlChecks.indexOf(c), 1);
+    if (on !== undefined) c.on = !!on;
+    if (every !== undefined && parseEvery(every)) c.every = parseEvery(every);
+    await chrome.storage.local.set({ crawlChecks });
+    return { ok: true };
+  });
+}
+async function checkNow({ id }) {
+  const { crawlChecks = [] } = await chrome.storage.local.get("crawlChecks");
+  const list = crawlChecks.filter((c) => !id || c.id === id);
+  const n = await lineAdd(list.map((c) => ({ url: c.url, opts: { ...c.opts, onlyNew: true }, why: "check", checkId: c.id })));
+  await chrome.storage.local.set({ linePaused: false });
+  lineNext();
+  return { ok: true, added: n };
+}
+
+async function queueDueChecks() {
+  const { crawlChecks = [] } = await chrome.storage.local.get("crawlChecks");
+  const due = dueChecks(crawlChecks);
+  if (due.length) await lineAdd(due.map((c) => ({ url: c.url, opts: { ...c.opts, onlyNew: true }, why: "check", checkId: c.id })));
+}
+
+// ---- crawls Grab hands over
+
+let pulling = null;
+function pullGrabCrawls(port) {  // one look at a time; a second caller waits for the one under way
+  return pulling ||= pullNow(port).finally(() => { pulling = null; });
+}
+async function pullNow(port) {
+  if (!(await autoPrefs()).fromGrab) return 0;
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/api/ext/crawl_tasks`, { method: "POST", headers: { "Content-Type": "application/json" },
+                                                                            body: "{}", signal: AbortSignal.timeout(5000) });
+    const { tasks = [] } = r.ok ? await r.json() : {};
+    let n = 0;
+    for (const t of tasks) {
+      const opts = crawlOptsOnly(t.options || {});
+      if (t.every > 0) n += (await checkAdd({ urls: [t.url], every: t.every, opts, now: true })).added || 0;
+      else n += await lineAdd([{ url: t.url, opts, why: "grab" }]);
+    }
+    if (n) {
+      await chrome.storage.local.set({ linePaused: false });
+      lineNext();
+    }
+    return n;
+  } catch { return 0; }
+}
+
+// ---- the timer
+
+async function autoTick() {
+  const port = await findGrab(true).catch(() => null);
+  if (port) await pullGrabCrawls(port);  // crawls Grab was asked for
+  await queueDueChecks().catch(() => {});
+  return lineNext();
+}
+chrome.alarms?.get("grab-auto").then((a) => { if (!a) chrome.alarms.create("grab-auto", { periodInMinutes: 1, delayInMinutes: 0.5 }); }).catch(() => {});
+chrome.alarms?.onAlarm.addListener((a) => { if (a.name === "grab-auto") autoTick().catch(() => {}); });
+
+/** Everything the Automation page shows. */
+async function lineStatus() {
+  const got = await chrome.storage.local.get(["crawlLine", "crawlChecks", "linePaused", "lineStats", "crawlResume"]);
+  const { crawl: now } = await chrome.storage.session.get("crawl");
+  const done = Object.keys(await doneMap()).length;
+  return { line: got.crawlLine || [], checks: got.crawlChecks || [], paused: !!got.linePaused, stats: got.lineStats || null,
+           crawl: now || null, resumable: !now?.running && got.crawlResume?.queue?.length ? { pages: got.crawlResume.queue.length, site: got.crawlResume.site, job: !!got.crawlResume.job } : null,
+           prefs: await autoPrefs(), remembered: done, busy: starting || ending || crawl.running };
+}
+
+async function lineGo() {
+  await chrome.storage.local.set({ linePaused: false });
+  const { crawlResume } = await chrome.storage.local.get("crawlResume");
+  if (!crawl.running && crawlResume?.job && crawlResume.queue?.length) return crawlStart({ resume: true });  // the one you stopped first
+  return lineNext();
+}
+
+async function lineHandle(msg) {
+  switch (msg.type) {
+    case "lineStatus": return lineStatus();
+    case "lineAdd": {
+      const urls = [...(msg.urls || []), ...pageList(msg.text || "")];
+      if (!urls.length) return { ok: false, error: "No page links in that" };
+      const added = await lineAdd(urls.map((url) => ({ url, opts: crawlOptsOnly(msg.opts || {}), why: "list" })));
+      await chrome.storage.local.set({ linePaused: false });
+      lineNext();
+      return { ok: true, added };
+    }
+    case "lineRemove":
+      await withLine(async () => {
+        const { crawlLine = [] } = await chrome.storage.local.get("crawlLine");
+        await chrome.storage.local.set({ crawlLine: msg.all ? [] : crawlLine.filter((j) => j.id !== msg.id) });
+      });
+      return { ok: true };
+    case "linePause": await chrome.storage.local.set({ linePaused: true }); return { ok: true };
+    case "lineGo": return lineGo();
+    case "checkAdd": return checkAdd(msg);
+    case "checkSet": return checkSet(msg);
+    case "checkNow": return checkNow(msg);
+    case "autoPrefs": return setAutoPrefs(msg.set || {});
+    case "doneForget": doneCache = {}; await chrome.storage.local.remove("crawlDone"); return { ok: true };
+    default: return null;
+  }
+}
+
 // handles for the end-to-end test (tests/test_extension_e2e.py), harmless otherwise
-globalThis.grabCatcher = { tabs, crawl, crawlStart, crawlStatus, crawlSendReview, recordTab, crawlToggle, dbg, browserDownload, nameDownload, send, quickDownload, hoverDownload, findGrab, shareLogins, stopSharing, maybeConnect, setAuto, autoStatus, flushPending, scanTab, sendMany,
+globalThis.grabCatcher = { tabs, crawl, crawlStart, lineAdd, lineNext, lineStatus, lineHandle, checkAdd, autoTick, pullGrabCrawls, markDone, setAutoPrefs, crawlStatus, crawlSendReview, recordTab, crawlToggle, dbg, browserDownload, nameDownload, send, quickDownload, hoverDownload, findGrab, shareLogins, stopSharing, maybeConnect, setAuto, autoStatus, flushPending, scanTab, sendMany,
                            resetThrottle: () => { lastAttempt = 0; lastShare = 0; } };
 
 chrome.runtime.onInstalled.addListener(() => {

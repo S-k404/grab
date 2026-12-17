@@ -381,6 +381,7 @@ SITE_HITS: list[str] = []  # every path the test site was asked for (the crawl t
 class _Site(BaseHTTPRequestHandler):
     root: Path
     hits: list = SITE_HITS
+    flaked: set = set()  # /flaky/ files that already failed once
 
     def log_message(self, *_):
         pass
@@ -461,6 +462,15 @@ class _Site(BaseHTTPRequestHandler):
             if not head:
                 self.wfile.write(body)
             return
+        if path.startswith("/flaky/") and not self.headers.get("Range") and path not in self.flaked:
+            # the first whole-file request fails (a server hiccup); asked again, it works
+            self.flaked.add(path)
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path.startswith("/flaky/"):
+            path = "/files/" + path[len("/flaky/"):]
         if path.startswith("/empty/"):  # answers "here's your video" with nothing in it
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
