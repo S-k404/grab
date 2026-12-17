@@ -49,14 +49,21 @@
 
   function mediaAt(x, y, min) {
     const covers = [];
+    const big = (r) => Math.max(r.width, r.height) >= min && Math.min(r.width, r.height) >= Math.min(min, 100);
     for (const el of stack(x, y).slice(0, 25)) {
-      if (el === document.body || el === document.documentElement || el.localName === "iframe") break;
-      const r = el.getBoundingClientRect();
-      if (Math.max(r.width, r.height) >= min && Math.min(r.width, r.height) >= Math.min(min, 100)
-          && picture(el) && getComputedStyle(el).visibility !== "hidden") {
+      if (el.localName === "iframe") return null;  // the frame's own button answers there
+      if (el === document.body || el === document.documentElement) break;
+      if (big(el.getBoundingClientRect()) && picture(el) && getComputedStyle(el).visibility !== "hidden") {
         return covers.some((c) => blocks(c, el)) ? null : el;
       }
       covers.push(el);
+    }
+    // a player that lets clicks pass through its video (pointer-events: none) hides it from the stack above
+    for (const v of document.querySelectorAll("video")) {
+      const r = v.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom && big(r) && getComputedStyle(v).visibility !== "hidden") {
+        return covers.some((c) => !c.contains(v) && blocks(c, v)) ? null : v;
+      }
     }
     return null;
   }

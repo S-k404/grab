@@ -235,6 +235,16 @@ def test_videos_that_used_to_slip_past_are_found(site, browser, grab_server):
     assert "Under 400 KB" in pc.js("document.querySelector('#otherList .why').textContent")
     assert "tiny-preview.mp4" in pc.js("document.querySelector('#otherList .u').textContent")
     assert "1 piece of streams" in pc.js("document.querySelector('#otherList .note').textContent")
+
+    # 5. a stream the page's own service worker fetched (no tab on the request): it belongs to the page's tab
+    open_page("/sw_page.html")
+    found = _wait(lambda: [i for i in state("/sw_page.html")["items"] if not i["hidden"]], 20, "the worker's stream")
+    assert found[0]["kind"] == "HLS" and "from=worker" in found[0]["url"]
+
+    # 6. a playlist named only in the query, from a server that calls it text/plain: read, and kept
+    open_page("/query.html")
+    found = _wait(lambda: [i for i in state("/query.html")["items"] if not i["hidden"] and i.get("inspected")], 20, "the query-named playlist")
+    assert found[0]["kind"] == "HLS" and found[0]["maxHeight"] == 360
     for c in (pc, b, sw):
         c.close()
 
@@ -431,6 +441,66 @@ def test_everything_on_the_page(site, browser, grab_server, tmp_path):
     assert {f.name for f in folder.iterdir()} == {"big.png", "wide.jpg", "lazy.jpg", "large.jpg", "image.jpg", "image (2).jpg",
                                                   "noext.png", "ep1.mp4"}
     assert (folder / "image.jpg").read_bytes() != (folder / "image (2).jpg").read_bytes()  # two pictures, both kept
+    for c in (pc, b, sw):
+        c.close()
+
+
+def test_crawl_plays_every_video_and_sends_them(site, browser, grab_server, tmp_path):
+    """The popup's Crawl: scrolls the page so the lazy thumbnail appears, clicks each player twice (the first
+    click only shows it), catches a playlist whose server calls it text/plain, visits the thumbnail's video page
+    and the page's links (same site only, never "Log out"), and Grab downloads every video it found."""
+    from conftest import SITE_HITS
+    dbg, sw_target = browser
+    grab_port, out = grab_server
+    sw = _connect(sw_target, grab_port)
+    with urllib.request.urlopen(f"http://127.0.0.1:{dbg}/json/version") as r:
+        b = CDP(json.load(r)["webSocketDebuggerUrl"])
+    page_url = f"{site}/crawl.html"
+    b.call("Target.createTarget", url=page_url)
+    tab_id = _wait(lambda: sw.js(f"chrome.tabs.query({{}}).then(ts => (ts.find(t => t.url === '{page_url}' && t.status === 'complete') || {{}}).id)"),
+                   20, "the crawl page to load")
+    SITE_HITS.clear()
+
+    # start it from the popup (in a window of its own, so the crawled tab stays in front, as it would for you)
+    popup = b.call("Target.createTarget", url=f"chrome-extension://{EXT_ID}/popup.html?tab={tab_id}", newWindow=True)["targetId"]
+    pc = CDP(_wait(lambda: next((t for t in _targets(dbg) if t["id"] == popup), None), 10, "popup")["webSocketDebuggerUrl"])
+    _wait(lambda: pc.js("document.querySelector('#cHost')?.textContent") == "127.0.0.1", 10, "the popup to set itself up")
+    pc.js("document.querySelector('#cFollow').click()")
+    assert not pc.js("document.querySelector('#cOpts').hidden")
+    pc.js("document.querySelector('#cDepth').value = '1'; document.querySelector('#cMax').value = '10'")
+    pc.js("document.querySelector('#cStart').click()")
+    _wait(lambda: pc.js("!document.querySelector('#cStop').hidden"), 10, "the crawl to start")
+    pc.close()
+    b.call("Target.closeTarget", targetId=popup)  # the popup closes when you click away; the crawl goes on
+
+    status = _wait(lambda: (lambda c: c if c and not c.get("running") else None)(sw.js("grabCatcher.crawlStatus()")),
+                   150, "the crawl to finish")
+    assert status["step"] == "Done", status
+    assert status["clicked"] >= 3 and status["pages"] == 3, status       # crawl page, its video page, the About page
+    assert "/crawl_video.html" in SITE_HITS and "/page.html" in SITE_HITS
+    assert "/logout" not in SITE_HITS                                     # never opened
+    assert "/vague/stream" in SITE_HITS                                   # the second click started episode two
+
+    def finished():
+        js = _jobs(grab_port)
+        kids = [j for j in js if j["parent"]]
+        return js if len(kids) >= 3 and all(j["status"] in ("done", "error", "skipped") for j in kids) else None
+    jobs = _wait(finished, 120, "Grab to download what the crawl found")
+    groups = {j["title"] for j in jobs if not j["parent"]}
+    assert any(t.endswith("crawled from Crawl Me") for t in groups), groups
+    assert any(t.endswith("crawled from Crawl Video Page") for t in groups), groups
+    kids = [j for j in jobs if j["parent"]]
+    assert all(j["status"] == "done" for j in kids), [(j["url"], j["status"], j["error"]) for j in kids if j["status"] != "done"]
+    urls = {urllib.parse.urlparse(j["url"]).path for j in kids}
+    assert {"/files/clip.mp4", "/vague/stream", "/files/vp9.webm"} <= urls, urls
+    files = [f for f in (out / "127.0.0.1").rglob("*") if f.is_file()]
+    assert len(files) >= 3 and all(duration(f) > 1 for f in files if f.suffix in (".mp4", ".webm", ".mkv")), files
+
+    # the popup shows how it went
+    popup = b.call("Target.createTarget", url=f"chrome-extension://{EXT_ID}/popup.html?tab={tab_id}", newWindow=True)["targetId"]
+    pc = CDP(_wait(lambda: next((t for t in _targets(dbg) if t["id"] == popup), None), 10, "popup")["webSocketDebuggerUrl"])
+    info = _wait(lambda: (lambda t: t if t.startswith("Done") else None)(pc.js("document.querySelector('#cInfo')?.textContent || ''")), 10, "crawl status")
+    assert "3 pages" in info and "sent to Grab" in info
     for c in (pc, b, sw):
         c.close()
 

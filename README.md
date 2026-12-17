@@ -271,7 +271,9 @@ Use this for sites with no download button and that yt-dlp doesn't know. It does
 2. Click **Load unpacked** and choose the extension folder. In Grab: Settings → **Show extension folder** (`~/Library/Application Support/Grab/browser-extension`), then drag it onto the dialog. Or use `browser-extension/` in this project.
 3. Pin **Grab Stream Catcher** to the toolbar.
 
-**After updating Grab, reload the extension:** on `chrome://extensions`, press ↻ on Grab Stream Catcher, then reload the pages you have open. (`./build_app.sh --update-runtime` refreshes the copy in Application Support.)
+**After updating Grab, reload the extension:** on `chrome://extensions`, press ↻ on Grab Stream Catcher, then reload the pages you have open. (`./build_app.sh --update-runtime` refreshes the copy in Application Support, and `grab-gui` refreshes it each time it starts.) When the copy is newer than the extension your browser is running, the popup says so and offers **Reload it**.
+
+**When something fails,** the popup says why under the buttons, in words you can act on: *Couldn't reach Grab. Is it open?*, *Grab refused this extension* (load the folder from Grab's Settings again), or the error Grab gave.
 
 **Use it** (with Grab running, clicking Download starts straight away; if Grab is closed, it opens and starts too):
 - **On the page itself:** a [Grab button on pictures and videos](#grab-button-and-altshiftd), and [on Reddit posts](#reddit-buttons).
@@ -286,6 +288,14 @@ Use this for sites with no download button and that yt-dlp doesn't know. It does
 - **Filters:** All, Pictures or Videos, and a minimum size (200 px by default, so icons and avatars stay out). Nothing starts ticked; click the tiles you want, or use *Select all* and *None*.
 - **Download N** sends them to Grab as one group in the list, *"N files from <page title>"*. They're saved in `<site>/<page title>/` under their own names. Two files with the same name become `image.jpg` and `image (2).jpg`, and links with no extension (X's pictures) get one.
 
+**Crawl:** the *Crawl* section of the popup goes through the page for you, in the tab you started it from, and sends every video on it to Grab. Use it on pages where the video's link only shows up once you play it.
+- **What it does:** it scrolls to the bottom so long and lazy lists load everything, then plays each video one at a time. It clicks the player (and clicks again when the first click only opens the player), starts it muted, catches the stream or file it loads, stops it, and moves on.
+- **Thumbnails that open their own page** (a picture with a length like *3:41*, or a play icon) aren't clicked: their pages are opened one by one instead, and the video there is played the same way.
+- **Also open the pages it links to:** tick it to crawl the rest of the site too. Choose how many links deep (1 to 3) and the most pages to open (10 to 300). Only pages on the same site are opened, never links that log you out, delete, change settings, or go to a cart or checkout.
+- **Videos and Pictures:** tick what to collect. Pictures are 300 px or bigger.
+- **What it sends:** each page's finds go to Grab as one group, *"N crawled from <page title>"*, and download one after another. The same video is never sent twice in one crawl. DRM, live streams, sound-only tracks and quality levels of a stream already listed are left out. If a page played video but no link showed up, the page itself goes to Grab, which looks inside it.
+- **Keep the tab in front while it runs:** browsers don't load video in background tabs. The popup shows progress (pages, videos played, sent to Grab) and has a **Stop** button; closing the tab stops it too. Clicks are made by the extension, so a site that only plays video after a real click may need you to press play once.
+
 **Auto-download:** turn on *Auto-download videos on <site>* in the popup (or *On every site*), and every video that site plays goes to Grab by itself. Nothing to click.
 - **Video pages on sites Grab knows**, such as a YouTube video or Short, an Instagram post or reel, an X post, a Reddit post, TikTok, Facebook, Vimeo, Dailymotion or a Twitch clip: as soon as the page starts playing, Grab gets the page link. That gives the best quality and the real title. A playlist (`&list=`) or start time in the link is dropped, so it's just that video.
 - **Other pages**, including feeds like X's home timeline: each stream the page loads goes to Grab, named after the page.
@@ -293,6 +303,8 @@ Use this for sites with no download button and that yt-dlp doesn't know. It does
 - **What it leaves alone:** DRM streams, live streams, audio-only tracks, ads, hover previews, clips under 4 s and the separate quality and audio parts of a stream. No more than 15 videos are sent from one page, so a page cycling previews can't flood Grab.
 - **Grab not running:** videos wait in the extension (up to 50, for 12 hours) and go when Grab is back. No window pops up.
 - **Off by default.** Channels, profiles and feed pages on YouTube aren't video pages, so browsing them downloads nothing.
+
+**What it catches that other ways miss:** playlists whose server calls them `text/plain` or `application/octet-stream`, or whose link names the `.m3u8`/`.mpd` only after the `?` (the extension opens the response to check), whole MP4s a player fetches without saying how big they are, and streams a page's own service worker fetches.
 
 **What it skips on purpose:**
 - **Stream pieces:** individual `.ts` and `.m4s` pieces of a stream are left out.

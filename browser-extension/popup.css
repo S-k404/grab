@@ -82,3 +82,12 @@ footer a { color: var(--accent); }
 
 [hidden] { display: none !important; }  /* sections laid out as grids still hide */
 .tile:not(.on) .tick { color: transparent; }
+
+.err { color: var(--err); font-size: 12px; }
+.update { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: var(--accent-soft); color: var(--text); font-size: 12px; }
+.update .link { color: var(--accent); font-weight: 600; padding: 0; }
+.crawl { border-bottom: 1px solid var(--line); display: grid; gap: 6px; }
+.crawl .row { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+.crawl .row .btn { margin: 0; padding: 0 14px; }
+.crawl select { height: 26px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; }
+#crawlState { text-transform: none; letter-spacing: 0; }

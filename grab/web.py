@@ -36,6 +36,43 @@ UI = Path(__file__).with_name("ui.html")
 # fake that, so this is what lets the extension - and only it - add downloads.
 EXTENSION_ORIGINS = {"chrome-extension://hejmghgkkgadcieojoganellldeehhog"}
 
+# The extension in this project, and the copy browsers load it from (outside Documents, so they need no folder
+# access). Grab refreshes the copy whenever it starts, so the copy can't fall behind the app.
+EXT_SOURCE = Path(__file__).resolve().parent.parent / "browser-extension"
+
+
+def _ext_version(folder: Path) -> str:
+    try:
+        return str(json.loads((folder / "manifest.json").read_text()).get("version") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def _sync_extension(sd: Path) -> None:
+    """Copy the project's browser extension to <state dir>/browser-extension when the copy differs."""
+    import filecmp
+    import shutil
+    dst = sd / "browser-extension"
+    if not (EXT_SOURCE / "manifest.json").is_file() or EXT_SOURCE.resolve() == dst.resolve():
+        return
+    skip = {"package.json", ".DS_Store"}
+    want = {f.relative_to(EXT_SOURCE) for f in EXT_SOURCE.rglob("*") if f.is_file() and f.name not in skip}
+    have = {f.relative_to(dst) for f in dst.rglob("*") if f.is_file()} if dst.is_dir() else set()
+    if want == have and all(filecmp.cmp(EXT_SOURCE / f, dst / f, shallow=False) for f in want):
+        return
+    try:
+        for f in have - want:
+            (dst / f).unlink(missing_ok=True)
+        for f in sorted(want):
+            (dst / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(EXT_SOURCE / f, dst / f)
+        from .core import log
+        log.info("browser extension copy updated to %s", _ext_version(dst))
+    except OSError as e:
+        from .core import log
+        log.warning("couldn't update the browser extension copy: %s", e)
+
+
 # Same presets as the buttons in the UI, so links from the extension use the one you picked in Grab.
 PRESETS = {
     "best": {"mode": "auto", "quality": "best"}, "2160": {"mode": "auto", "quality": "2160"},
@@ -194,10 +231,10 @@ def _add_picked(page: str, title: str, items, base_opts: Options, ua: str = "", 
         if not url.startswith(("http://", "https://")) or url in seen:
             continue
         seen.add(url)
-        kind = i.get("kind") if i.get("kind") in ("video", "audio", "file", "post", "page") else "image"
+        kind = i.get("kind") if i.get("kind") in ("video", "audio", "file", "post", "page", "stream") else "image"
         if kind in ("post", "page") or (url == unwrap_url(str(i.get("page") or "")) and _ext(url) not in _ONE_FILE_EXTS):
             posts.append(url)       # a web page: Grab has to look inside it
-        elif _ext(url) in ("m3u8", "mpd"):
+        elif kind == "stream" or _ext(url) in ("m3u8", "mpd"):  # a playlist, even one whose link doesn't say so
             streams.append(url)
         else:
             files.append((url, kind))
@@ -291,6 +328,7 @@ class Handler(BaseHTTPRequestHandler):
             # read-only "is Grab running?" - browsers don't put an Origin on extension GETs, and web
             # pages can't read the answer anyway (no CORS header for them)
             return self._ext_send(200, {"app": "grab", "version": __version__,
+                                        "extension": _ext_version(EXT_SOURCE) or _ext_version(state_dir() / "browser-extension"),
                                         "preset": State.prefs().get("preset", "best")})
         if u.path == "/api/ext/check":  # read-only: "does Grab know this site?"
             page = (q.get("url") or [""])[0]
@@ -563,7 +601,8 @@ def _ext_add_many(handler: Handler):
     prefs = State.prefs()
     base = Options.from_dict({**State.base_options().to_dict(), **PRESETS.get(prefs.get("preset", "best"), {})})
     group = _add_picked(str(body.get("page") or ""), str(body.get("title") or "")[:200], body.get("items"), base,
-                        str(body.get("user_agent") or ""), heading="{n} files from {name}")
+                        str(body.get("user_agent") or ""),
+                        heading="{n} crawled from {name}" if body.get("crawled") else "{n} files from {name}")
     if not group:
         return handler._ext_send(400, {"error": "nothing to download"})
     return handler._ext_send(200, {"added": group.children, "id": group.id})
@@ -586,6 +625,7 @@ def main(argv=None):
     from .core import log, start_log_file
     start_log_file(sd / "logs" / "grab.log")
     log.info("engine %s started (yt-dlp %s)", __version__, tool_status()["yt-dlp"])
+    _sync_extension(sd)
     workers = State.prefs().get("workers") or a.jobs
     State.mgr = Manager(int(workers), state_file=str(sd / "history.json"),
                         keep_history=State.prefs().get("keep_history", True) is not False)
