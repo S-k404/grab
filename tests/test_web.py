@@ -575,3 +575,66 @@ def test_a_recording_from_the_extension_is_saved_piece_by_piece(gui):
 def test_ping_says_where_grabs_folder_is_inside_downloads(gui):
     base, _, _ = gui
     assert "downloads_sub" in get(base + "/api/ext/ping")
+
+
+EXT = "chrome-extension://hejmghgkkgadcieojoganellldeehhog"
+
+
+def test_crawls_wait_in_grab_until_the_extension_takes_them(gui):
+    """`grab crawl` / POST /api/crawl: pages wait in Grab (each once), the ping says how many, only the extension may
+    take them, and taking them empties the queue."""
+    base, _, tmp = gui
+    r = post(base + "/api/crawl", {"urls": "https://site.example/videos\nhttps://site.example/videos\nnot a link", "every": "6h",
+                                   "options": {"next": True, "onlyNew": True, "bogus": 1, "depth": "2"}})
+    assert r["added"] == 1, r
+    t = r["tasks"][0]
+    assert t["url"] == "https://site.example/videos" and t["every"] == 6 and t["options"] == {"next": True, "depth": 2, "onlyNew": True}
+    assert post(base + "/api/crawl", {"urls": ["https://site.example/videos"]})["added"] == 0   # already waiting
+    assert get(base + "/api/ext/ping")["crawls"] == 1
+    assert [x["url"] for x in get(base + "/api/crawls")["tasks"]] == ["https://site.example/videos"]
+    assert json.loads((tmp / "state" / "crawl_tasks.json").read_text())[0]["url"] == "https://site.example/videos"
+    with pytest.raises(urllib.error.HTTPError) as e:  # a web page can't take them (nor see them)
+        post(base + "/api/ext/crawl_tasks", {}, origin="https://evil.example")
+    assert e.value.code == 403
+    with pytest.raises(urllib.error.HTTPError) as e:  # nor add one
+        post(base + "/api/crawl", {"urls": "https://site.example/x"}, origin="https://evil.example")
+    assert e.value.code == 403
+    taken = post(base + "/api/ext/crawl_tasks", {}, origin=EXT)["tasks"]
+    assert [x["url"] for x in taken] == ["https://site.example/videos"]
+    assert post(base + "/api/ext/crawl_tasks", {}, origin=EXT)["tasks"] == []                  # each once
+    assert get(base + "/api/ext/ping")["crawls"] == 0
+
+
+def test_crawl_bad_requests_and_removing(gui):
+    base, _, _ = gui
+    for body, word in (({"urls": ""}, "no page links"), ({"urls": "https://s.example/a", "every": "soon"}, "not a time")):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            post(base + "/api/crawl", body)
+        assert e.value.code == 400 and word in json.load(e.value)["error"]
+    ids = [t["id"] for t in post(base + "/api/crawl", {"urls": "https://s.example/a https://s.example/b"})["tasks"]]
+    assert post(base + "/api/crawl/remove", {"id": ids[0]})["removed"] == 1
+    assert [t["url"] for t in get(base + "/api/crawls")["tasks"]] == ["https://s.example/b"]
+    assert post(base + "/api/crawl/remove", {})["removed"] == 1
+    assert get(base + "/api/crawls")["tasks"] == []
+
+
+def test_grab_crawl_command_hands_pages_to_grab(gui, tmp_path):
+    base, _, _ = gui
+    port = base.rsplit(":", 1)[1]
+    pages = tmp_path / "pages.txt"
+    pages.write_text("# my pages\nhttps://s.example/one\nhttps://s.example/two\n")
+    run = lambda *a: subprocess.run([sys.executable, "-m", "grab.cli", "crawl", "--port", port, *a], capture_output=True, text=True, timeout=60)
+    r = run("-f", str(pages), "https://s.example/three", "--every", "1d", "--next", "--to-the-end")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Handed 3 page(s)" in r.stdout and "every 24 h" in r.stdout
+    tasks = get(base + "/api/crawls")["tasks"]
+    assert [t["url"] for t in tasks] == ["https://s.example/three", "https://s.example/one", "https://s.example/two"]
+    assert tasks[0]["every"] == 24 and tasks[0]["options"] == {"onlyNew": True, "next": True, "scroll": "end"}
+    r = run("--list")
+    assert r.returncode == 0 and "3 crawl(s) waiting" in r.stdout and "https://s.example/two" in r.stdout
+    r = run("https://s.example/x", "--every", "whenever")
+    assert r.returncode == 2 and "not a time" in r.stderr
+    r = run("--clear")
+    assert r.returncode == 0 and "Dropped 3" in r.stdout
+    r = subprocess.run([sys.executable, "-m", "grab.cli", "crawl", "--port", "1", "https://s.example/x"], capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0

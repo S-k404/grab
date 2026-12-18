@@ -25,6 +25,7 @@ from pathlib import Path
 from . import __version__
 from .core import (BROWSER_NAMES, BROWSERS, MODES, QUALITIES, USER_AGENT, Manager, Options, installed_browsers,
                    is_collection, parse_urls, tool_status, unwrap_url)
+from .crawls import CrawlTasks
 from .schedule import Scheduler
 from .updater import Updater
 from .watch import Watcher
@@ -113,6 +114,7 @@ class State:
     updater: Updater
     scheduler: Scheduler
     watcher: Watcher
+    crawls: CrawlTasks
     # the last few things the picker listed: {id: {"source": url, "thumbs": {item id: url}}}, for /api/pickthumb
     listings: collections.OrderedDict = collections.OrderedDict()
     listings_lock = threading.Lock()
@@ -332,10 +334,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._ext_send(200, {"app": "grab", "version": __version__,
                                         "extension": _ext_version(EXT_SOURCE) or _ext_version(state_dir() / "browser-extension"),
                                         "preset": State.prefs().get("preset", "best"),
-                                        "downloads_sub": _downloads_sub()})
+                                        "downloads_sub": _downloads_sub(),
+                                        "crawls": len(State.crawls.waiting())})
         if u.path == "/api/ext/check":  # read-only: "does Grab know this site?"
             page = (q.get("url") or [""])[0]
             return self._ext_send(200, {"site": _supported_site(page) if page.startswith("http") else None})
+        if u.path == "/api/crawls":  # crawls waiting for the browser extension to pick them up
+            return self._send(200, {"tasks": State.crawls.waiting()})
         if u.path == "/api/jobs":
             return self._send(200, {"jobs": State.mgr.snapshot(), "workers": State.mgr.workers, "learned": State.mgr.learned,
                                     "update": State.updater.status, "schedule": State.scheduler.status,
@@ -391,6 +396,11 @@ class Handler(BaseHTTPRequestHandler):
             n = save_shared_cookies(list(body.get("cookies") or [])[:5000], [str(x) for x in body.get("sites") or []][:20],
                                     str(body.get("browser") or "")[:40])
             return self._ext_send(200, {"ok": True, "saved": n})
+        if urllib.parse.urlparse(self.path).path == "/api/ext/crawl_tasks":
+            # the extension takes the crawls waiting for it (each once)
+            if not self._extension():
+                return self._send(403, {"error": "forbidden"})
+            return self._ext_send(200, {"tasks": State.crawls.take()})
         if urllib.parse.urlparse(self.path).path == "/api/ext/hello":
             if not self._extension():
                 return self._send(403, {"error": "forbidden"})
@@ -523,6 +533,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, {"ok": True})
             except (ValueError, KeyError) as e:
                 return self._send(400, {"error": str(e).strip("'")})
+        if path == "/api/crawl":
+            # {"urls": "…" | [...], "every": "6h" (optional), "options": {...}}: crawled in the browser by the extension
+            raw = body.get("urls", "")
+            urls = parse_urls("\n".join(raw) if isinstance(raw, list) else str(raw))
+            if not urls:
+                return self._send(400, {"error": "no page links"})
+            try:
+                added = State.crawls.add(urls, body.get("every") or 0, body.get("options") or {})
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            return self._send(200, {"added": len(added), "tasks": added})
+        if path == "/api/crawl/remove":  # {"id"} or {} for all of them
+            return self._send(200, {"removed": State.crawls.remove(body.get("id") or None)})
         if path == "/api/forget":
             mgr.forget()
             return self._send(200, {"ok": True})
@@ -733,6 +756,7 @@ def main(argv=None):
 
     State.scheduler = Scheduler(State.mgr, State.prefs).start()
     State.watcher = Watcher(State.mgr, sd / "watch.json", State.base_options).start()
+    State.crawls = CrawlTasks(sd / "crawl_tasks.json")
     State.updater = Updater(State.mgr, sd / "update.json", State.prefs, restart)
     State.updater.after_restart()
     State.mgr.outdated_hook = State.updater.request
