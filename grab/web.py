@@ -23,9 +23,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import __version__
-from .core import (BROWSER_NAMES, BROWSERS, MODES, QUALITIES, USER_AGENT, Manager, Options, installed_browsers,
-                   is_collection, parse_urls, tool_status, unwrap_url)
+from .core import (BROWSER_NAMES, BROWSERS, IMAGE_FORMATS, MODES, NAMING_STYLES, QUALITIES, USER_AGENT, Manager,
+                   Options, installed_browsers, is_collection, parse_urls, tool_status, unwrap_url)
 from .crawls import CrawlTasks
+from .safety import check_proxy, clean_header_pairs, write_private
 from .schedule import Scheduler
 from .updater import Updater
 from .watch import Watcher
@@ -143,8 +144,7 @@ class State:
 
     @classmethod
     def save_prefs(cls, prefs: dict):
-        cls.prefs_file.parent.mkdir(parents=True, exist_ok=True)
-        cls.prefs_file.write_text(json.dumps(prefs, indent=1))
+        write_private(cls.prefs_file, json.dumps(prefs, indent=1))  # holds the send key and maybe a proxy login
 
 
 def _open(path: str, reveal: bool):
@@ -348,7 +348,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/config":
             return self._send(200, {
                 "defaults": State.defaults.to_dict(), "tools": tool_status(), "version": __version__,
-                "modes": MODES, "qualities": QUALITIES, "browsers": BROWSERS, "workers": State.mgr.workers,
+                "modes": MODES, "qualities": QUALITIES, "image_formats": IMAGE_FORMATS, "naming_styles": NAMING_STYLES,
+                "browsers": BROWSERS, "workers": State.mgr.workers,
                 "prefs": State.prefs(), "port": self.server.server_address[1],
                 "installed_browsers": [{"id": b, "name": BROWSER_NAMES[b]} for b in installed_browsers()],
                 "send_key": State.send_key(),
@@ -443,6 +444,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "nothing to download"})
             return self._send(200, {"added": group.children, "id": group.id})
         if path == "/api/prefs":
+            try:
+                check_proxy(str((body.get("prefs") or {}).get("proxy_url") or ""))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
             State.save_prefs(body.get("prefs") or {})
             if body.get("prefs", {}).get("workers"):
                 mgr.set_workers(body["prefs"]["workers"])
@@ -471,6 +476,14 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("reveal"):
                 _open(str(target), reveal=True)
             return self._send(200, {"count": len(rows), "path": str(target)})
+        if path == "/api/retry_deep":
+            # Force headless Chromium network + DOM extraction for tricky JS/popup pages
+            job = mgr.get(jid)
+            if not job:
+                return self._send(400, {"error": "unknown download"})
+            job.opts.deep_extract = True
+            mgr.retry(jid)
+            return self._send(200, {"ok": True})
         if path == "/api/retry_login":
             # "Use your login from <browser>": retry this download with that browser's cookies
             job, browser = mgr.get(jid), str(body.get("browser") or "")
@@ -491,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/analyze":
             from .analyze import analyze
             try:
-                return self._send(200, analyze(str(body.get("url") or ""), State.base_options()))
+                return self._send(200, analyze(str(body.get("url") or ""), State.base_options(), deep=bool(body.get("deep"))))
             except Exception as e:  # noqa: BLE001
                 from .core import _clean_err, _tip, needs_login
                 msg = _clean_err(e)
@@ -601,12 +614,35 @@ def _ext_add_impl(handler: Handler):
             from .core import batch_names
             clean = unwrap_url(url)
             opts.filename = batch_names([(clean, "image")])[clean]
-    if url != page:  # a raw stream: it needs the page as Referer, and the page's title as its name
-        opts.referer = page if page.startswith("http") else ""
-        opts.title = str(body.get("title") or "")[:200]
+    if body.get("quality") and str(body.get("quality")) in QUALITIES:
+        opts.quality = str(body["quality"])
+    if body.get("mode") in MODES:
+        opts.mode = str(body["mode"])
+    # Optional per-site cookies for this download (when sharing is enabled, works on any site the user is logged into)
+    raw_cookies = body.get("cookies")
+    if isinstance(raw_cookies, list) and raw_cookies and not opts.cookies_file:
+        from .core import save_crawl_cookies
+        cpath = save_crawl_cookies(raw_cookies)
+        if cpath:
+            opts.cookies_file = cpath
+    # Optional real request headers captured by the extension (iframe Referer, Origin, Authorization, etc.)
+    # Authorization / X-... tokens are only ever sent to this link's own host (never to another host a playlist
+    # or redirect points at) and are kept out of the history file: see grab/safety.py
+    safe_hdrs = clean_header_pairs(body.get("headers"), allow=lambda n: (
+        n.lower() in ("referer", "origin", "authorization", "user-agent", "accept", "accept-language") or n.lower().startswith("x-")))
+    captured_ref = next((v for k, v in safe_hdrs.items() if k.lower() == "referer"), "")
+    if url != page or captured_ref:  # a raw stream: it needs the real Referer (iframe or page), headers, and page title
+        ref = captured_ref or (page if page.startswith("http") else "")
+        if ref:
+            opts.referer = ref
+        if url != page:
+            opts.title = str(body.get("title") or "")[:200]
         ua = str(body.get("user_agent") or "")
+        merged = {**(opts.headers or {}), **{k: v for k, v in safe_hdrs.items() if k.lower() != "referer"}}
         if ua:
-            opts.headers = {**(opts.headers or {}), "User-Agent": ua}  # same browser identity that played it
+            merged.setdefault("User-Agent", ua)  # same browser identity that played it
+        if merged:
+            opts.headers = merged
     jobs = State.mgr.add([url], opts)
     if body.get("now"):
         for j in jobs:

@@ -202,6 +202,75 @@ setTimeout(() => document.querySelector("#feed").insertAdjacentHTML("beforeend",
         (pics / name).parent.mkdir(parents=True, exist_ok=True)
         _ffmpeg("-f", "lavfi", "-i", f"testsrc=size={size}", "-frames:v", "1", str(pics / name))
     (pics / "noext.png").rename(pics / "noext")  # like X's pictures: .../media/ID?format=png
+    # Valid 1x1 lossless WebP image (no libwebp encoder needed) and 2-frame animated GIF
+    (pics / "real.webp").write_bytes(
+        b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00\x2f\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00"
+    )
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=size=160x120:rate=4", "-t", "1", str(pics / "anim.gif"))
+    # Two-hop iframe embed: outer -> mid -> inner (keeps outer page title)
+    (root / "hop_inner.html").write_text("""<!doctype html><html><head><title>Inner Embed</title></head><body>
+<script>const cfg = {"file": "/files/ep2.mp4"};</script></body></html>""")
+    (root / "hop_mid.html").write_text("""<!doctype html><html><head><title>Middle Frame</title></head><body>
+<iframe src="/hop_inner.html"></iframe></body></html>""")
+    (root / "hop_outer.html").write_text("""<!doctype html><html><head><title>Two-Hop Article Title</title></head><body>
+<iframe src="/hop_mid.html"></iframe></body></html>""")
+    # Hostile streaming page with clickjacking overlay, false popup tabs, JS confirm dialog,
+    # fake VPN download trap, and a real Download button serving an opaque filename ("720p.mp4")
+    (root / "ad_trap.html").write_text("""<!doctype html><html><head><title>Fake Ad Tab</title></head><body>
+<h1>Fake Ad Landing</h1><a href="/empty/ad.mp4" download>Fast Download</a></body></html>""")
+    (root / "popup_trap.html").write_text("""<!doctype html><html><head>
+<title>Watch - Real Documentary Episode 7 | VideoSite</title>
+<meta property="og:title" content="Real Documentary Episode 7">
+<style>
+body { margin: 0; padding: 16px; font: 14px sans-serif; }
+#clickjack { position: fixed; inset: 0; opacity: 0.01; z-index: 99999; cursor: pointer; }
+.post { max-width: 520px; }
+.video-player { width: 480px; height: 270px; background: #112; color: #fff; display: grid; place-items: center; cursor: pointer; }
+.video-player video { width: 480px; height: 270px; }
+.bar { height: 44px; padding: 8px 0; display: flex; gap: 10px; }
+</style></head><body>
+<h1>Real Documentary Episode 7</h1>
+<div id="clickjack"></div>
+<div class="post">
+  <div class="video-player" id="vp"><span>Click to watch</span></div>
+  <div class="bar" id="bar"></div>
+</div>
+<script>
+const adUrl = () => location.protocol + "//localhost:" + location.port + "/ad_trap.html";
+document.getElementById("clickjack").addEventListener("click", () => {
+  window.open(adUrl() + "?src=clickjack", "_blank", "noopener");
+});
+const vp = document.getElementById("vp");
+let clicks = 0;
+vp.addEventListener("click", () => {
+  clicks++;
+  if (clicks === 1) {
+    // First click opens a false popunder/popup tab
+    window.open(adUrl() + "?src=popunder", "_blank");
+    vp.innerHTML = "<span>Click again to start player</span>";
+    return;
+  }
+  if (clicks === 2) {
+    // Second click triggers a blocking JS confirm dialog + another false tab
+    try { window.confirm("Enable browser notifications?"); } catch (_) {}
+    window.open(adUrl() + "?src=layer2", "_blank", "noopener");
+    vp.innerHTML = "<span>Ready — click to play</span>";
+    return;
+  }
+  if (clicks !== 3) return;
+  const v = document.createElement("video");
+  v.muted = true; v.playsInline = true; v.src = "/files/ep1.mp4";
+  vp.replaceChildren(v);
+  v.play().catch(() => {});
+  const bar = document.getElementById("bar");
+  bar.innerHTML = '<a class="fake-dl" href="' + adUrl() + '?src=vpn">Fast Download (VPN)</a>'
+                + '<button class="real-dl">Download</button>';
+  bar.querySelector(".real-dl").addEventListener("click", () => {
+    const a = document.createElement("a");
+    a.href = "/sitedl-opaque/720p.mp4"; a.download = "720p.mp4"; document.body.append(a); a.click(); a.remove();
+  });
+});
+</script></body></html>""")
     (root / "gallery.html").write_text("""<!doctype html><html><head><title>Holiday Photos</title>
 <meta property="og:image" content="/files/pics/big.png">
 <style>.hero { width: 600px; height: 300px; background: url('/files/pics/bg.jpg') center / cover; }</style></head><body>
@@ -427,6 +496,35 @@ class _Site(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+        if path.startswith("/sitedl-opaque/"):  # real video served with an opaque filename ("720p.mp4")
+            body = (self.root / "files" / "ep1.mp4").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Disposition", 'attachment; filename="720p.mp4"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+            return
+        if path.startswith("/webp-as-jpg/"):  # WebP bytes served at a .jpg URL (CDN auto-format)
+            body = (self.root / "files/pics/real.webp").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/webp")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+            return
+        if path.startswith("/hls-as-mp4/"):  # .mp4 URL that actually serves an HLS playlist
+            base = f"http://{self.headers.get('Host')}"
+            body = (f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\n{base}/files/hls/index.m3u8\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+            return
         if path.startswith("/sitedl/"):  # the site's own Download button: only for the page's visitor, as the browser asks
             host = self.headers.get("Host")
             ok = "session=dl1" in (self.headers.get("Cookie") or "") and (self.headers.get("Referer") or "").startswith(f"http://{host}/dl")

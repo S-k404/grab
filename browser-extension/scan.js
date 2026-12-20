@@ -4,11 +4,12 @@
 // pickItems() is the popup's filter; it runs under Node for the tests.
 
 export function scanPage() {
-  const { VID, abs, isPicture, largest, image, videoUrls, backgrounds } = globalThis.grabMedia;
+  const { VID, abs, isPicture, upgradeImageUrl, largest, image, videoUrls, backgrounds } = globalThis.grabMedia;
   const found = new Map();
   const add = (raw, kind, w, h, name) => {
-    const url = raw && abs(raw);
+    let url = raw && abs(raw);
     if (!url) return;
+    if (kind === "image" && upgradeImageUrl) url = upgradeImageUrl(url);
     const old = found.get(url);
     if (old) {
       old.w = Math.max(old.w, w || 0);
@@ -23,23 +24,34 @@ export function scanPage() {
   for (let ri = 0; ri < roots.length; ri++) {
     for (const el of roots[ri].querySelectorAll("*")) {
       allEls.push(el);
-      if (el.shadowRoot && roots.length < 200) roots.push(el.shadowRoot);
-      if (allEls.length >= 4000) break;
+      if (el.shadowRoot && roots.length < 300) roots.push(el.shadowRoot);
+      if (allEls.length >= 20000) break;
     }
-    if (allEls.length >= 4000) break;
+    if (allEls.length >= 20000) break;
   }
   const qAll = (sel) => roots.flatMap((r) => [...r.querySelectorAll(sel)]);
 
+  // Collapse <picture> blocks into their single highest-resolution image (no duplicate fallback + source)
+  const pictureImgs = new Set();
+  for (const pic of qAll("picture")) {
+    const img = pic.querySelector("img");
+    if (img) pictureImgs.add(img);
+    let best = img ? image(img) : { url: "", w: 0, h: 0, name: "" };
+    if (!(img && isPicture(img.closest("a[href]")?.href || ""))) {
+      for (const s of pic.querySelectorAll("source[srcset], source[data-srcset]")) {
+        const big = largest(s.getAttribute("srcset") || s.getAttribute("data-srcset"));
+        if (big && (big.w > (best.w || 0) || !best.url)) best = { ...best, url: big.u, w: big.w || best.w };
+      }
+    }
+    if (best.url) add(best.url, "image", best.w, best.h, best.name);
+  }
   for (const img of qAll("img")) {
+    if (pictureImgs.has(img)) continue;
     const i = image(img);
     add(i.url, "image", i.w, i.h, i.name);
   }
-  for (const s of qAll("picture source[srcset]")) {
-    const big = largest(s.getAttribute("srcset"));
-    if (big) add(big.u, "image", big.w, 0);
-  }
   for (const v of qAll("video")) {
-    for (const u of videoUrls(v)) if (u && !u.startsWith("blob:")) add(u, "video", v.videoWidth, v.videoHeight);
+    for (const u of videoUrls(v)) if (u && !u.startsWith("blob:")) add(u, "video", v.videoWidth, v.videoHeight, v.title);
   }
   for (const a of qAll("audio")) {
     const urls = [a.currentSrc, a.getAttribute("src"), a.getAttribute("data-src"),
@@ -61,9 +73,15 @@ export function scanPage() {
   return [...found.values()];
 }
 
-/** The popup's filter: pictures, videos or both, and a minimum size (things whose size isn't known always pass). */
-export function pickItems(items, { kind = "all", min = 0 } = {}) {
-  return items.filter((i) => (kind === "all" || i.kind === kind) && (!min || !(i.w || i.h) || Math.max(i.w, i.h) >= min));
+/** The popup's filter: pictures, videos or both, optional search query, and a minimum size (unknown sizes always pass). */
+export function pickItems(items, { kind = "all", min = 0, q = "" } = {}) {
+  const needle = String(q || "").trim().toLowerCase();
+  return items.filter((i) => {
+    const kindMatch = kind === "all" || i.kind === kind || (kind === "video" && i.kind === "stream");
+    const sizeMatch = !min || !(i.w || i.h) || Math.max(i.w, i.h) >= min;
+    const textMatch = !needle || (i.name || "").toLowerCase().includes(needle) || (i.url || "").toLowerCase().includes(needle);
+    return kindMatch && sizeMatch && textMatch;
+  });
 }
 
 /** Lightweight self-contained DOM probe for unplayed/paused streams on the page. */

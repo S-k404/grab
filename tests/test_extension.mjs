@@ -2,12 +2,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { pickItems, mergeScans } from "../browser-extension/scan.js";
-import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, totalSize, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey,
-         sniffable, sniffKind } from "../browser-extension/detect.js";
-import { followable, pageKey, crawlResults, fileLike, cleanPart, dlPath, dlFolder, crawlSettings, longEnough, pageList, parseEvery, everyText, dueChecks,
+import { classify, explain, parseHls, parseDash, parseIsoDuration, dashHasDrm, dashIsLive, label, totalSize, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey,
+         sniffable, sniffKind, pendingSplit } from "../browser-extension/detect.js";
+import { followable, isFalseTabUrl, pageKey, crawlResults, fileLike, cleanPart, dlPath, dlFolder, crawlSettings, longEnough, pageList, parseEvery, everyText, dueChecks,
          retryable } from "../browser-extension/crawl.js";
 import "../browser-extension/media.js";  // globalThis.grabMedia (a classic script: only its pure helpers run here)
-const { redditUrl, buttonOn, postFromLinks, siteOf: mediaSiteOf } = globalThis.grabMedia;
+const { redditUrl, buttonOn, postFromLinks, siteOf: mediaSiteOf, upgradeImageUrl, largest } = globalThis.grabMedia;
 
 const H = (o) => Object.entries(o).map(([name, value]) => ({ name, value: String(value) }));
 const req = (url, headers = {}, type = "xmlhttprequest", statusCode = 200) => ({ url, type, statusCode, responseHeaders: H(headers) });
@@ -402,4 +402,86 @@ test("automation: download errors worth another try", () => {
 test("crawl: 'only new videos' is a setting like the others", () => {
   assert.equal(crawlSettings({}).onlyNew, false);
   assert.equal(crawlSettings({ onlyNew: 1 }).onlyNew, true);
+});
+
+test("DASH manifest parsing: resolutions, duration, variants, DRM and live", () => {
+  assert.equal(parseIsoDuration("PT1H2M15.5S"), 3735.5);
+  assert.equal(parseIsoDuration("PT45S"), 45);
+  assert.equal(parseIsoDuration("bad"), null);
+  const mpd = `<?xml version="1.0"?>
+  <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT3M10S">
+    <Period>
+      <AdaptationSet mimeType="video/mp4">
+        <Representation id="1" height="720" bandwidth="2500000" codecs="avc1.64001f"/>
+        <Representation id="2" height="1080" bandwidth="5500000" codecs="avc1.640028"/>
+      </AdaptationSet>
+      <AdaptationSet mimeType="audio/mp4">
+        <Representation id="a1" mimeType="audio/mp4" bandwidth="128000"/>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+  const d = parseDash(mpd, "https://cdn.site.com/stream.mpd");
+  assert.equal(d.maxHeight, 1080);
+  assert.equal(d.duration, 190);
+  assert.equal(d.drm, false);
+  assert.equal(d.live, false);
+  assert.deepEqual(d.variants.map((v) => v.height), [720, 1080]);
+  assert.equal(parseDash("<html>not mpd</html>"), null);
+});
+
+test("HLS master playlist parses codecs and frame rate", () => {
+  const master = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",FRAME-RATE=59.94
+1080p60.m3u8`;
+  const p = parseHls(master, "https://cdn.site.com/master.m3u8");
+  assert.equal(p.variants[0].codecs, "avc1.640028,mp4a.40.2");
+  assert.equal(p.variants[0].fps, 60);
+});
+
+test("media: upgradeImageUrl and srcset with commas in CDN URLs", () => {
+  assert.equal(upgradeImageUrl("https://site.com/_next/image?url=https%3A%2F%2Fcdn.site.com%2Fp.jpg&w=384&q=75"), "https://cdn.site.com/p.jpg");
+  assert.equal(upgradeImageUrl("https://site.com/cdn-cgi/image/width=400,quality=80/https://cdn.site.com/a.png"), "https://cdn.site.com/a.png");
+  assert.equal(upgradeImageUrl("https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Cat.jpg/320px-Cat.jpg"), "https://upload.wikimedia.org/wikipedia/commons/a/ab/Cat.jpg");
+  assert.equal(upgradeImageUrl("https://i.pinimg.com/236x/aa/bb/pic.jpg"), "https://i.pinimg.com/originals/aa/bb/pic.jpg");
+  assert.equal(upgradeImageUrl("https://i.imgur.com/AbCdEf1m.jpg"), "https://i.imgur.com/AbCdEf1.jpg");
+  assert.equal(upgradeImageUrl("https://pbs.twimg.com/media/Abc?format=jpg&name=small"), "https://pbs.twimg.com/media/Abc?format=jpg&name=orig");
+  assert.equal(upgradeImageUrl("https://preview.redd.it/abc.jpg?width=640"), "https://i.redd.it/abc.jpg");
+  const big = largest("/cdn-cgi/image/w=400,q=80/a.jpg 400w,/cdn-cgi/image/w=1600,q=80/a.jpg 1600w");
+  assert.equal(big.u, "/cdn-cgi/image/w=1600,q=80/a.jpg");
+  assert.equal(big.w, 1600);
+});
+
+test("everything on page: search filter q and stream kind", () => {
+  const items = [
+    { url: "https://cdn.site.com/sunset.jpg", kind: "image", w: 1200, h: 800, name: "Beach sunset" },
+    { url: "https://cdn.site.com/master.m3u8", kind: "stream", w: 0, h: 1080, name: "HLS 1080p" },
+    { url: "https://cdn.site.com/cat.png", kind: "image", w: 800, h: 600, name: "Cat" },
+  ];
+  assert.deepEqual(pickItems(items, { kind: "video" }).map((i) => i.kind), ["stream"]);
+  assert.deepEqual(pickItems(items, { q: "sunset" }).map((i) => i.name), ["Beach sunset"]);
+  assert.deepEqual(pickItems(items, { q: "1080p" }).map((i) => i.kind), ["stream"]);
+});
+
+test("crawl: false-tab detection and opaque filename title preservation", () => {
+  assert.equal(isFalseTabUrl("https://popads.net/go?id=1", "example.com"), true);
+  assert.equal(isFalseTabUrl("https://other-site.org/landing", "example.com"), true);
+  assert.equal(isFalseTabUrl("https://cdn.example.com/watch/1", "example.com"), false);
+  assert.equal(isFalseTabUrl("https://other-cdn.net/files/real.mp4", "example.com"), false);
+  assert.equal(dlPath("Grab/site", "720p.mp4", "Real Documentary Episode 7"), "Grab/site/Real Documentary Episode 7.mp4");
+  assert.equal(dlPath("Grab/site", "1080p.mp4", "Real Documentary Episode 7"), "Grab/site/Real Documentary Episode 7.mp4");
+  assert.equal(dlPath("Grab/site", "video_hd.mp4", "Real Documentary Episode 7"), "Grab/site/Real Documentary Episode 7.mp4");
+  assert.equal(dlPath("Grab/site", "master.mp4", "Real Documentary Episode 7"), "Grab/site/Real Documentary Episode 7.mp4");
+  assert.equal(dlPath("Grab/site", "clip.mp4", "Endless Feed"), "Grab/site/clip.mp4");
+});
+
+test("the offline queue (on disk) never holds request headers: Authorization / X-... tokens stay in memory", () => {
+  const pick = { url: "https://cdn.site.com/a.m3u8", page: "https://site.com/v", title: "T", direct: false,
+                 headers: { Authorization: "Bearer SECRET", "X-Token": "tok", Referer: "https://site.com/" } };
+  const [safe, headers] = pendingSplit(pick);
+  assert.deepEqual(Object.keys(safe).sort(), ["direct", "page", "title", "url"]);
+  assert.ok(!JSON.stringify(safe).includes("SECRET") && !("headers" in safe));
+  assert.equal(headers.Authorization, "Bearer SECRET");
+  assert.equal(pick.headers.Authorization, "Bearer SECRET");  // the original is untouched
+  assert.deepEqual(pendingSplit({ url: "u", headers: {} }), [{ url: "u" }, null]);
+  assert.deepEqual(pendingSplit({ url: "u" }), [{ url: "u" }, null]);
 });

@@ -15,13 +15,18 @@ from grab.core import Manager, Options, friendly_name, prefers_gallery, site_fol
 from grab.browser import SniffResult
 from grab.extract import (
     _merge_sniff_result,
+    correct_media_ext,
     extract_from_html,
+    extract_media,
     extract_threads,
     parse_threads_payloads,
     missing_media_ext,
     resolve_file_host,
+    sniff_image_ext,
     sniff_media_ext,
     strip_byte_range,
+    unpack_packer_js,
+    upgrade_image_url,
 )
 from grab.web import _supported_site
 
@@ -293,3 +298,123 @@ def test_a_download_with_no_extension_is_named_by_what_it_is():
     assert sniff_media_ext(b"<!doctype html><html>" + b"\x00" * 32) == "" and sniff_media_ext(b"") == ""
     assert missing_media_ext("Episode 3", mp4) == "mp4" and missing_media_ext("abc123", mp4) == "mp4"
     assert missing_media_ext("Clip.mp4", mp4) == "" and missing_media_ext("Song.MP3", mp4) == ""   # it already has one
+
+
+def test_upgrade_image_url_rewrites_cdn_proxies_to_full_resolution():
+    cases = [
+        ("https://site.example/_next/image?url=https%3A%2F%2Fcdn.example%2Fpic.jpg&w=640&q=75", "https://cdn.example/pic.jpg"),
+        ("https://site.example/cdn-cgi/image/width=400,quality=80/https://cdn.example/pic.png", "https://cdn.example/pic.png"),
+        ("https://substackcdn.com/image/fetch/w_600,c_limit,f_auto/https%3A%2F%2Fcdn.example%2Fsub.jpg", "https://cdn.example/sub.jpg"),
+        ("https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Cat.jpg/320px-Cat.jpg", "https://upload.wikimedia.org/wikipedia/commons/a/ab/Cat.jpg"),
+        ("https://static.wikia.nocookie.net/wiki/images/a/ab/Hero.png/revision/latest/scale-to-width-down/250?cb=123", "https://static.wikia.nocookie.net/wiki/images/a/ab/Hero.png/revision/latest"),
+        ("https://i.pinimg.com/236x/aa/bb/cc/pic.jpg", "https://i.pinimg.com/originals/aa/bb/cc/pic.jpg"),
+        ("https://i.imgur.com/AbCdEf1m.jpg", "https://i.imgur.com/AbCdEf1.jpg"),
+        ("https://i0.wp.com/blog.example/wp-content/uploads/photo-300x200.jpg?resize=300%2C200", "https://blog.example/wp-content/uploads/photo.jpg"),
+        ("https://cdn.shopify.com/s/files/1/item_300x300.jpg?v=1", "https://cdn.shopify.com/s/files/1/item.jpg?v=1"),
+        ("https://lh3.googleusercontent.com/abc123=w400-h300-no", "https://lh3.googleusercontent.com/abc123=s0"),
+        ("https://miro.medium.com/v2/resize:fit:640/format:webp/1*abc.png", "https://miro.medium.com/v2/1*abc.png"),
+        ("https://pbs.twimg.com/media/Abc123?format=jpg&name=small", "https://pbs.twimg.com/media/Abc123?format=jpg&name=orig"),
+        ("https://preview.redd.it/abc123.jpg?width=640&s=xyz", "https://i.redd.it/abc123.jpg"),
+        ("https://64.media.tumblr.com/abc/s400x600/pic.jpg", "https://64.media.tumblr.com/abc/s2048x3072/pic.jpg"),
+        ("https://media.discordapp.net/attachments/1/2/pic.png?width=400&height=300", "https://cdn.discordapp.com/attachments/1/2/pic.png"),
+    ]
+    for src, expected in cases:
+        assert upgrade_image_url(src) == expected, (src, upgrade_image_url(src))
+    # Already original or non-image proxy stays None
+    assert upgrade_image_url("https://cdn.example/photo.jpg") is None
+
+
+def test_sniff_image_ext_and_correct_media_ext():
+    jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    webp = b"RIFF\x12\x00\x00\x00WEBPVP8 " + b"\x00" * 32
+    avif = b"\x00\x00\x00\x1cftypavif" + b"\x00" * 32
+    heic = b"\x00\x00\x00\x18ftypheic" + b"\x00" * 32
+    gif = b"GIF89a" + b"\x00" * 32
+    mp4 = b"\x00\x00\x00\x20ftypisom" + b"\x00" * 32
+    assert sniff_image_ext(jpg) == "jpg"
+    assert sniff_image_ext(png) == "png"
+    assert sniff_image_ext(webp) == "webp"
+    assert sniff_image_ext(avif) == "avif"
+    assert sniff_image_ext(heic) == "heic"
+    assert sniff_image_ext(gif) == "gif"
+    # WebP bytes served at a .jpg URL -> corrected to .webp
+    assert correct_media_ext("photo.jpg", webp) == "photo.webp"
+    # Compatible alias (.jpeg for jpg) left unchanged
+    assert correct_media_ext("photo.jpeg", jpg) is None
+    # Missing extension added for both images and videos
+    assert correct_media_ext("noext", png) == "noext.png"
+    assert correct_media_ext("stream_file", mp4) == "stream_file.mp4"
+    # HTML bytes never renamed
+    assert correct_media_ext("photo.jpg", b"<!doctype html><html>") is None
+
+
+def test_unpack_packer_js_and_hex_unescape():
+    packed = "eval(function(p,a,c,k,e,d){return p}('0 1=\"2://3.4/5.6\";',7,7,'var|stream|https|cdn|example|master|m3u8'.split('|'),0,{}))"
+    unpacked = unpack_packer_js(packed)
+    assert unpacked and 'var stream="https://cdn.example/master.m3u8";' in unpacked[0]
+
+    html = (
+        f"<html><head><title>Packed Stream</title></head><body>"
+        f"<script>{packed}</script>"
+        f'<script>var backup = "\\x68\\x74\\x74\\x70\\x73://cdn.example/hex_video.mp4";</script>'
+        f"</body></html>"
+    )
+    res, _, _ = extract_from_html("https://site.example/watch", html)
+    urls = [it.url for it in res.items]
+    assert "https://cdn.example/master.m3u8" in urls
+    assert "https://cdn.example/hex_video.mp4" in urls
+
+
+def test_video_ranking_drops_ads_previews_and_collapses_quality_siblings():
+    html = """<html><head><title>Real Episode</title></head><body>
+    <script>
+      const cfg = {
+        "poster": "https://cdn.example/poster.jpg",
+        "src": "https://cdn.example/player.html",
+        "ad": "https://pubads.g.doubleclick.net/ad.mp4",
+        "preview": "https://cdn.example/preview_clip.mp4",
+        "low": "https://cdn.example/movie_360p.mp4",
+        "high": "https://cdn.example/movie_1080p.mp4"
+      };
+    </script></body></html>"""
+    res, _, _ = extract_from_html("https://site.example/watch", html)
+    assert [it.url for it in res.items] == ["https://cdn.example/movie_1080p.mp4"]
+    assert res.items[0].fallback_url == "https://cdn.example/movie_360p.mp4"
+
+    # Distinct episodes stay separate
+    multi = """<html><head><title>Season</title></head><body>
+    <video src="https://cdn.example/ep1.mp4"></video>
+    <video src="https://cdn.example/ep2.mp4"></video>
+    </body></html>"""
+    res2, _, _ = extract_from_html("https://site.example/season", multi)
+    assert {it.url for it in res2.items} == {"https://cdn.example/ep1.mp4", "https://cdn.example/ep2.mp4"}
+
+
+def test_generic_image_extraction_picture_srcset_and_best_title():
+    html = """<html><head><title>Loading...</title>
+    <script type="application/ld+json">{"@type":"ImageObject","contentUrl":"https://cdn.example/ld_photo.png"}</script>
+    </head><body>
+    <h1>Mountain Expedition Photos</h1>
+    <picture>
+      <source srcset="/cdn-cgi/image/w=400,q=80/https://cdn.example/peak.jpg 400w,/cdn-cgi/image/w=1600,q=80/https://cdn.example/peak.jpg 1600w">
+      <img src="/cdn-cgi/image/w=400,q=80/https://cdn.example/peak.jpg" alt="Summit">
+    </picture>
+    <img src="https://cdn.example/thumb.jpg" data-orig-file="https://i.pinimg.com/236x/aa/bb/cc/alpine.jpg" alt="Alpine">
+    <img src="https://cdn.example/icon.png" width="16" height="16" class="favicon">
+    </body></html>"""
+    res, _, _ = extract_from_html("https://site.example/photos", html, want_images=True)
+    assert res.title == "Mountain Expedition Photos"
+    by_url = {it.url: it for it in res.items}
+    assert "https://cdn.example/peak.jpg" in by_url
+    assert by_url["https://cdn.example/peak.jpg"].fallback_url == "https://site.example/cdn-cgi/image/w=1600,q=80/https://cdn.example/peak.jpg"
+    assert "https://i.pinimg.com/originals/aa/bb/cc/alpine.jpg" in by_url
+    assert by_url["https://i.pinimg.com/originals/aa/bb/cc/alpine.jpg"].fallback_url == "https://i.pinimg.com/236x/aa/bb/cc/alpine.jpg"
+    assert "https://cdn.example/ld_photo.png" in by_url
+    assert "https://cdn.example/icon.png" not in by_url
+
+
+def test_two_hop_iframe_extraction(site):
+    res = extract_media(f"{site}/hop_outer.html", allow_browser=False)
+    assert res.title == "Two-Hop Article Title"
+    assert [it.url for it in res.items] == [f"{site}/files/ep2.mp4"]

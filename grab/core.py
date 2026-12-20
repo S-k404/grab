@@ -38,21 +38,42 @@ import yt_dlp
 from yt_dlp.utils import DownloadCancelled, parse_bytes, sanitize_filename
 
 from .browser import _parse_netscape_cookies
+from .safety import (
+    ScopedRedirectHandler,
+    ScopedYoutubeDL,
+    UnsafeManifest,
+    check_proxy,
+    child_headers,
+    host_of,
+    is_plain_header,
+    plain_headers,
+    require_web_url,
+    safe_manifest,
+    same_host,
+    scoped_for,
+    split_headers,
+    write_private,
+)
 from .extract import (
     ExtractedItem,
     ExtractionResult,
     _filename_from_cd,
+    correct_media_ext,
     extract_google_drive_confirm,
     extract_media,
     is_threads_url,
     missing_media_ext,
     not_media_reason,
     resolve_file_host,
+    sniff_image_ext,
     strip_byte_range,
+    upgrade_image_url,
 )
 
 MODES = ("auto", "video", "audio", "images", "direct")
 QUALITIES = ("best", "2160", "1440", "1080", "720", "480", "360")
+IMAGE_FORMATS = ("original", "png", "jpg", "webp")
+NAMING_STYLES = ("default", "uploader", "date", "clean")
 BROWSERS = ("", "extension", "chrome", "safari", "firefox", "zen", "brave", "edge", "chromium", "opera", "vivaldi")
 
 # browser id -> app names to look for in /Applications (to only offer browsers you actually have)
@@ -376,6 +397,11 @@ class Options:
     rate_limit: str = ""            # e.g. "5M" per job
     subfolder: str = ""             # set for playlist children
     filename: str = ""              # exact file name for one link of a page batch (see batch_names), so clashes stay apart
+    image_format: str = "original"  # "original" | "png" | "jpg" | "webp" (convert WebP/AVIF/HEIC to compatible images)
+    upgrade_images: bool = True     # upgrade CDN/thumbnail image links to full-resolution originals (with fallback)
+    naming: str = "default"         # "default" | "uploader" | "date" | "clean"
+    proxy_url: str = ""             # optional HTTP/SOCKS5 proxy (e.g. http://127.0.0.1:8080 or socks5://...)
+    deep_extract: bool = False      # force headless Chromium deep network + DOM extraction directly
 
     @classmethod
     def from_dict(cls, d: dict) -> "Options":
@@ -464,6 +490,7 @@ class Job:
     def to_record(self) -> dict:
         rec = {k: getattr(self, k) for k in self._KEEP}
         rec["opts"] = self.opts.to_dict()
+        rec["opts"]["headers"] = plain_headers(self.opts.headers)  # tokens/Authorization never reach the history file
         if self.status == "error":
             rec["log"] = list(self.log)  # so "Copy details" still works after a restart
         return rec
@@ -471,6 +498,7 @@ class Job:
     @classmethod
     def from_record(cls, rec: dict) -> "Job":
         job = cls(url=rec["url"], opts=Options.from_dict(rec.get("opts") or {}), id=rec["id"])
+        job.opts.headers = plain_headers(job.opts.headers)
         for k in cls._KEEP:
             if k in rec and k not in ("id", "url"):
                 setattr(job, k, rec[k])
@@ -754,10 +782,7 @@ class Manager:
         with self.cv:
             skip = set() if self.keep_history else set(self._finished_ids(failed=True))
             recs = [j.to_record() for j in self.jobs.values() if j.id not in skip][-self.HISTORY_LIMIT:]
-        tmp = self.state_file.with_suffix(".tmp")
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps({"version": 1, "jobs": recs, "learned": self.learned}))
-        tmp.replace(self.state_file)
+        write_private(self.state_file, json.dumps({"version": 1, "jobs": recs, "learned": self.learned}))
 
     def _autosave(self):
         last = None
@@ -908,6 +933,8 @@ def parse_urls(text) -> list[str]:
             if not ("." in host or host == "localhost" or ":" in host):
                 continue
             part = unwrap_url(part)
+            if re.match(r"^file:", part, re.I):  # a link to a file on this Mac is never a download
+                continue
             if part not in seen:
                 seen.add(part)
                 out.append(part)
@@ -1094,10 +1121,25 @@ def _hint_name(o: "Options", url: str) -> str | None:
     return f"{title.replace('%', '%%')} [{hashlib.sha1(url.encode()).hexdigest()[:6]}]{_clip_suffix(o)}.%(ext)s"
 
 
+_OPAQUE_STEM_RE = re.compile(
+    r"^(?:download|file|video|media|index|master|playlist|stream|get|blob|play(?:back)?|source|output|untitled|"
+    r"(?:4320|2160|1440|1080|720|540|480|360|240)p?|(?:video|stream|clip)[_-]?(?:hd|sd|uhd|fhd|\d{3,4}p?)|"
+    r"[a-f0-9]{16,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$",
+    re.IGNORECASE,
+)
+
+
+def _is_opaque_stem(stem: str) -> bool:
+    """True when a URL's filename says nothing about the title (video.mp4, 1080p.mp4, master, a8f9c0...)."""
+    s = (stem or "").strip()
+    return not s or bool(_OPAQUE_STEM_RE.match(s))
+
+
 def batch_names(items: list[tuple[str, str]], hints: dict[str, str] | None = None) -> dict[str, str]:
     """File names for links downloaded together ([(url, "image"|"video"|"audio"|"file")]): the link's own name,
     with an extension when it has none (X: ...?format=jpg), and "name (2).jpg" when two would clash.
-    hints: a better name for links whose own name has no extension (Bluesky: .../com.atproto.sync.getBlob?...)."""
+    hints: a better name for links whose own name has no extension (Bluesky: .../com.atproto.sync.getBlob?...)
+    or for videos/audio whose URL filename is generic (video.mp4, 1080p.mp4, master.mp4)."""
     names, seen = {}, set()
     for url, kind in items:
         u = urllib.parse.urlparse(url)
@@ -1112,7 +1154,14 @@ def batch_names(items: list[tuple[str, str]], hints: dict[str, str] | None = Non
             else:
                 fmt = (urllib.parse.parse_qs(u.query).get("format") or [""])[0].lower()
                 fallback = {"video": "mp4", "audio": "mp3", "file": "bin"}.get(kind, "jpg")
-                stem, ext = base, fmt if re.fullmatch(r"[a-z0-9]{2,5}", fmt) else fallback
+                stem = (hint if hint and _is_opaque_stem(base) else base)
+                ext = fmt if re.fullmatch(r"[a-z0-9]{2,5}", fmt) else fallback
+        elif kind in ("video", "audio") and _is_opaque_stem(stem):
+            hint = sanitize_filename((hints or {}).get(url) or "")
+            if hint:
+                h_stem = hint.rpartition(".")[0] if re.search(r"\.[A-Za-z0-9]{2,5}$", hint) else hint
+                if h_stem and not _is_opaque_stem(h_stem):
+                    stem = h_stem
         stem = stem.encode()[:120].decode(errors="ignore") or "file"
         name, n = f"{stem}.{ext}", 2
         while name.lower() in seen:
@@ -1123,7 +1172,15 @@ def batch_names(items: list[tuple[str, str]], hints: dict[str, str] | None = Non
 
 
 def name_pattern(o: "Options") -> str:
-    return f"%(title).120B [%(id).64B]{_clip_suffix(o)}.%(ext)s"
+    clip = _clip_suffix(o)
+    style = getattr(o, "naming", "default") or "default"
+    if style == "uploader":
+        return f"%(uploader,channel,creator|Unknown).50B - %(title).100B [%(id).64B]{clip}.%(ext)s"
+    if style == "date":
+        return f"%(upload_date>%Y-%m-%d|undated)s - %(title).110B [%(id).64B]{clip}.%(ext)s"
+    if style == "clean":
+        return f"%(title).150B{clip}.%(ext)s"
+    return f"%(title).120B [%(id).64B]{clip}.%(ext)s"
 
 
 def _cap_filename(name: str, max_bytes: int = 230) -> str:
@@ -1349,6 +1406,7 @@ def _download_item(
     else:
         id_ov = hashlib.sha1((item.url or job.url).encode()).hexdigest()[:8]
 
+    scope = item.url or job.url  # tokens captured with this file belong to its host and no other
     before_files = list(job.files)
     site_key_ov = res.site or None
     custom_arch = bool(item.archive_id)
@@ -1356,14 +1414,17 @@ def _download_item(
     if item.dash_xml:
         with tempfile.TemporaryDirectory(prefix="grab-mpd-") as tmpdir:
             mpd_path = Path(tmpdir) / "manifest.mpd"
-            mpd_path.write_text(item.dash_xml, encoding="utf-8")
             try:
+                # yt-dlp reads this copy through file://, so first make sure it points at the web only
+                mpd_path.write_text(safe_manifest(item.dash_xml, scope if scope.startswith("http") else job.url, "dash"),
+                                    encoding="utf-8")
                 run_ytdlp(
                     job, mgr,
                     target_url=mpd_path.as_uri(),
                     out_site_key=site_key_ov,
                     extra_cookie_file=cookie_file,
                     extra_headers=hdrs,
+                    scope_url=scope,
                     title_override=title_ov,
                     id_override=id_ov,
                     allow_file_urls=True,
@@ -1383,6 +1444,7 @@ def _download_item(
                     out_site_key=site_key_ov,
                     extra_cookie_file=cookie_file,
                     extra_headers=hdrs,
+                    scope_url=scope,
                     title_override=title_ov,
                     id_override=id_ov,
                     disable_archive=custom_arch,
@@ -1395,6 +1457,7 @@ def _download_item(
                 out_site_key=site_key_ov,
                 extra_cookie_file=cookie_file,
                 extra_headers=hdrs,
+                scope_url=scope,
                 title_override=title_ov,
                 id_override=id_ov,
                 disable_archive=custom_arch,
@@ -1402,6 +1465,29 @@ def _download_item(
         except DownloadCancelled:
             raise
         except Exception as yt_item_err:  # noqa: BLE001
+            if item.fallback_url and item.fallback_url != item.url:
+                job.note(f"[grab] primary media failed ({_clean_err(yt_item_err)}), trying fallback source")
+                job.files = list(before_files)
+                job.progress = None
+                try:
+                    run_ytdlp(
+                        job, mgr,
+                        target_url=item.fallback_url,
+                        out_site_key=site_key_ov,
+                        extra_cookie_file=cookie_file,
+                        extra_headers=hdrs,
+                        scope_url=scope,
+                        title_override=title_ov,
+                        id_override=id_ov,
+                        disable_archive=custom_arch,
+                    )
+                    if item.archive_id and o.archive and not o.clip and job.status == "done":
+                        _record_archive(o.out_dir, item.archive_id)
+                    return
+                except DownloadCancelled:
+                    raise
+                except Exception as fb_err:  # noqa: BLE001
+                    job.note(f"[grab] fallback yt-dlp failed ({_clean_err(fb_err)})")
             if item.kind == "stream" or o.clip or (o.mode == "audio" and item.kind != "audio") or classify(str(yt_item_err)) == "gone":
                 raise
             job.note(f"[grab] yt-dlp couldn't fetch media ({_clean_err(yt_item_err)}) -> direct download")
@@ -1414,6 +1500,7 @@ def _download_item(
                 extra_headers=hdrs,
                 dest_site=site_key_ov,
                 title_override=title_ov,
+                fallback_url=item.fallback_url,
             )
     else:
         run_direct(
@@ -1423,6 +1510,7 @@ def _download_item(
             extra_headers=hdrs,
             dest_site=site_key_ov,
             title_override=title_ov,
+            fallback_url=item.fallback_url,
         )
 
     if item.archive_id and o.archive and not o.clip and job.status == "done":
@@ -1446,14 +1534,15 @@ def _download_extracted(job: Job, mgr: Manager | None, res: ExtractionResult) ->
     if len(items) > 1 and res.site != "Threads" and mgr is not None:
         sub = o.subfolder or sanitize_filename(res.title or site_folder(job.url))
         page_cookie = _write_temp_cookies(res.cookies_text, prefix=f"page-{job.id}-") if (res.cookies_text and not o.cookies_file) else None
+        urls = [it.url for it in items]
         child_opts = dataclasses.replace(
             o,
             items="",
             subfolder=sub,
             referer=o.referer or job.url,
             cookies_file=page_cookie or o.cookies_file,
+            headers=child_headers(o.headers, job.url, urls),
         )
-        urls = [it.url for it in items]
         titles = {it.url: it.title for it in items if it.title}
         kids = mgr.add(urls, child_opts, parent=job.id, front=True, titles=titles)
         for k, it in zip(kids, items):
@@ -1503,6 +1592,22 @@ def run_job(job: Job, mgr: Manager):
         job.note(f"[grab] stripped CDN byte-range query -> {unranged}")
         job.url = unranged
 
+    if o.deep_extract:
+        job.tool = "grab"
+        job.stage = "deep browser extraction"
+        with login_for(o) as (cookie_file, _b):
+            res = extract_media(
+                job.url, mode=o.mode, cookie_file=cookie_file, referer=o.referer,
+                cancel_event=job.cancel_event, note=job.note,
+                proxy=_proxy_for(job), force_browser=True, upgrade_images=o.upgrade_images,
+            )
+        if res.drm and not res.items:
+            raise RuntimeError(f"{res.drm} — Grab can't download DRM-protected streams.")
+        if res.items:
+            job.strategy = "browser extract"
+            return _download_extracted(job, mgr, res)
+        raise RuntimeError(res.error or "No downloadable media found in browser extraction")
+
     if o.mode == "direct" or (o.mode == "auto" and _ext(job.url) in DIRECT_EXTS):
         return run_direct(job, mgr)
     if is_threads_url(job.url) and o.mode != "images":
@@ -1512,6 +1617,7 @@ def run_job(job: Job, mgr: Manager):
             res = extract_media(
                 job.url, mode=o.mode, cookie_file=cookie_file, referer=o.referer,
                 cancel_event=job.cancel_event, note=job.note,
+                proxy=_proxy_for(job), upgrade_images=o.upgrade_images,
             )
         if res.items:
             return _download_extracted(job, mgr, res)
@@ -1524,7 +1630,26 @@ def run_job(job: Job, mgr: Manager):
         raise RuntimeError((res.error or "Threads: no downloadable media found at this post") + login_hint)
 
     if o.mode == "images":
-        return run_gallery_smart(job)
+        try:
+            return run_gallery_smart(job)
+        except DownloadCancelled:
+            raise
+        except Exception as img_err:  # noqa: BLE001
+            err_s = str(img_err)
+            if job.cancel_event.is_set() or classify(err_s) in ("gone", "login", "bot"):
+                raise
+            job.note(f"gallery-dl: {err_s} -> trying page image extraction")
+            job.files, job.progress = [], None
+            job.stage = "extracting page images"
+            with login_for(o) as (cookie_file, _b):
+                res = extract_media(
+                    job.url, mode="images", cookie_file=cookie_file, referer=o.referer,
+                    cancel_event=job.cancel_event, note=job.note,
+                    proxy=_proxy_for(job), upgrade_images=o.upgrade_images,
+                )
+            if res.items:
+                return _download_extracted(job, mgr, res)
+            raise RuntimeError(err_s + _tip(err_s)) from None
     if o.mode == "auto" and prefers_gallery(job.url):
         # whole profiles / subreddits / boards: gallery-dl gets every post's photos AND videos
         try:
@@ -1595,6 +1720,7 @@ def run_job(job: Job, mgr: Manager):
         res = extract_media(
             job.url, mode=o.mode, cookie_file=cookie_file, referer=o.referer,
             cancel_event=job.cancel_event, note=job.note,
+            proxy=_proxy_for(job), upgrade_images=o.upgrade_images,
         )
     if res.is_direct_content:
         if not o.smart and (o.mode in ("video", "audio") or o.clip):
@@ -1694,6 +1820,17 @@ def _use_impersonate(p: dict):
     p["impersonate"] = ImpersonateTarget.from_str("chrome")
 
 
+def _use_safari_impersonate(p: dict):
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+    p["impersonate"] = ImpersonateTarget.from_str("safari")
+
+
+def _use_ffmpeg_hls(p: dict):
+    if FFMPEG:
+        p["hls_prefer_native"] = False
+        p["external_downloader"] = {"m3u8": FFMPEG, "m3u8_native": FFMPEG, "dash": FFMPEG}
+
+
 # name -> (label shown in the UI, how it changes the yt-dlp options)
 STRATEGIES = {
     "gentle": ("fewer connections", lambda p: p.update(
@@ -1702,6 +1839,9 @@ STRATEGIES = {
     "client": ("another YouTube player", lambda p: p.update(
         extractor_args={"youtube": {"player_client": ["tv", "web_safari", "mweb"]}})),
     "impersonate": ("browser TLS", _use_impersonate),
+    "safari": ("Safari TLS", _use_safari_impersonate),
+    "ipv4": ("IPv4 only", lambda p: p.update(source_address="0.0.0.0")),
+    "ffmpeg_hls": ("ffmpeg stream downloader", _use_ffmpeg_hls),
     "aria2": ("aria2c multi-connection", lambda p: (_use_aria2(p, 4), p.update(continuedl=False))),
     "native": ("built-in downloader", lambda p: (_use_native(p), p.update(continuedl=False))),
     "simple": ("simpler format", lambda p: p.update(
@@ -1714,12 +1854,16 @@ def ladder(kind: str, job: Job, tried: list[str]) -> list[str]:
     o = job.opts
     switch_dl = "native" if (o.aria2_streams and ARIA2C) else ("aria2" if ARIA2C else None)
     yt = "client" if _is_youtube(job.url) else None
+    is_stream_url = _ext(job.url) in ("m3u8", "mpd") or "m3u8" in job.url.lower() or "mpd" in job.url.lower()
+    ff_hls = "ffmpeg_hls" if (FFMPEG and is_stream_url) else None
     order = {
-        "network": ["gentle", yt, "impersonate", switch_dl, "simple"],
+        "network": ["gentle", yt, "impersonate", "ipv4", ff_hls, switch_dl, "safari", "simple"],
         "bot": [],  # other YouTube players only offer 360p without a login; the fix is a browser login
-        "format": ["simple", yt, "impersonate"],
-        "other": ["gentle", yt, "impersonate"],
+        "format": ["simple", yt, ff_hls, "impersonate"],
+        "other": ["gentle", yt, "impersonate", ff_hls, "ipv4"],
     }.get(kind, [])
+    if split_headers(o.headers)[1]:  # tokens only travel through yt-dlp's own, host-scoped requests
+        order = [s for s in order if s not in ("aria2", "ffmpeg_hls", "impersonate", "safari")]
     return [s for s in order if s and s not in tried]
 
 
@@ -1787,9 +1931,33 @@ def _clean_err(e: Exception) -> str:
     return msg.split("\n")[0][:400]
 
 
+def _scoped_groups(job: Job, extra_headers: dict | None = None, scope_url: str = "") -> list:
+    """[(scoped headers, address whose host they belong to)]: tokens/Authorization given with the job belong
+    to the job's own host; those captured for one extracted file belong to that file's host."""
+    groups = []
+    own = split_headers(job.opts.headers)[1]
+    if own:
+        groups.append((own, job.url))
+    item = split_headers(extra_headers)[1]
+    if item and scope_url:
+        groups.append((item, scope_url))
+    return groups
+
+
+def _proxy_for(job: Job) -> str:
+    """The proxy this download uses. A proxy you chose beats the speed limiter's own local one (which would
+    connect straight out and skip yours); a malformed one is an error, never a quiet direct connection."""
+    try:
+        return check_proxy(job.opts.proxy_url) or job.proxy
+    except ValueError as e:
+        raise RuntimeError(str(e)) from None
+
+
 def _headers(o: Options) -> dict:
+    """The headers that may go to any host (UA, Referer, Origin...). Tokens/Authorization/Cookie from
+    o.headers are scoped to one host instead: see _scoped_groups."""
     h = {"User-Agent": USER_AGENT}
-    h.update(o.headers or {})
+    h.update(plain_headers(o.headers))
     if o.referer:
         h["Referer"] = o.referer
         p = urllib.parse.urlparse(o.referer)
@@ -1900,8 +2068,9 @@ def ytdlp_options(job: Job, strategy: str | None = None, login: tuple = (None, N
     }
     if FFMPEG:
         params["ffmpeg_location"] = FFMPEG
-    if job.proxy:
-        params["proxy"] = job.proxy
+    effective_proxy = _proxy_for(job)
+    if effective_proxy:
+        params["proxy"] = effective_proxy
     if o.polite and polite_group(job.url):
         params.update(sleep_interval_requests=1.5, sleep_interval=2, max_sleep_interval=6)
     if o.items:
@@ -1983,6 +2152,58 @@ _COMPATIBLE_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
 _TEXT_SUBS = {"subrip", "ass", "ssa", "webvtt", "mov_text", "srt", "text"}
 _COMPATIBLE_CONTAINERS = {".mp4", ".m4v", ".mov"}
 _VIDEO_COMPAT_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".ts", ".ogv"}
+_CONVERTIBLE_IMAGE_EXTS = {".webp", ".avif", ".heic", ".heif", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+
+
+def _is_animated_image(path: str) -> bool:
+    """True for animated GIFs or animated WebPs (never flatten animations to a single frame)."""
+    try:
+        data = Path(path).read_bytes()[:256 * 1024]
+    except OSError:
+        return False
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        # Multiple Graphic Control Extension blocks indicate animation
+        return data.count(b"\x21\xf9\x04") > 1
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return b"ANIM" in data[:128] or b"ANMF" in data[:256]
+    return False
+
+
+def convert_image(job: Job, path: str, target_fmt: str) -> str:
+    """Convert a downloaded image (e.g. WebP/AVIF/HEIC) into a universally compatible format (png/jpg/webp)."""
+    fmt = (target_fmt or "original").lower()
+    if fmt == "original" or fmt not in ("png", "jpg", "webp") or not FFMPEG or not os.path.isfile(path):
+        return path
+    p = Path(path)
+    cur = p.suffix.lower()
+    if cur not in _CONVERTIBLE_IMAGE_EXTS:
+        return path
+    norm_cur = ".jpg" if cur == ".jpeg" else cur
+    want = f".{fmt}"
+    if norm_cur == want or _is_animated_image(path):
+        return path
+    out = p.with_suffix(f".conv{want}")
+    cmd = [FFMPEG, "-v", "error", "-y", "-i", path, "-frames:v", "1"]
+    if fmt == "jpg":
+        cmd += ["-q:v", "2"]
+    elif fmt == "webp":
+        cmd += ["-quality", "90"]
+    cmd.append(str(out))
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except subprocess.SubprocessError:
+        out.unlink(missing_ok=True)
+        return path
+    if r.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+        out.unlink(missing_ok=True)
+        job.note(f"[grab] couldn't convert {p.name} to {fmt.upper()}, kept original")
+        return path
+    final = p.with_suffix(want)
+    os.replace(out, final)
+    if final != p:
+        p.unlink(missing_ok=True)
+    job.note(f"[grab] converted image {cur.lstrip('.').upper()} → {fmt.upper()}")
+    return str(final)
 
 
 def make_compatible(job: Job, path: str) -> str:
@@ -2140,6 +2361,7 @@ def run_ytdlp(
     id_override: str | None = None,
     allow_file_urls: bool = False,
     disable_archive: bool = False,
+    scope_url: str = "",
 ):
     job.tool = "yt-dlp"
     o0 = job.opts
@@ -2156,9 +2378,15 @@ def run_ytdlp(
             params["enable_file_urls"] = True
         if extra_cookie_file:
             params["cookiefile"] = extra_cookie_file
+        groups = _scoped_groups(job, extra_headers, scope_url or fetch_url)
+        if groups:
+            # tokens go only to their own host, through yt-dlp itself: aria2c/ffmpeg would send them everywhere
+            for key in ("external_downloader", "external_downloader_args"):
+                params.pop(key, None)
+            params["hls_prefer_native"] = True
         if extra_headers:
             merged_hdrs = dict(params.get("http_headers") or {})
-            merged_hdrs.update(extra_headers)
+            merged_hdrs.update(plain_headers(extra_headers))
             ref = next((v for k, v in merged_hdrs.items() if k.lower() == "referer"), "")
             if ref and not any(k.lower() == "origin" for k in merged_hdrs):
                 rp = urllib.parse.urlparse(ref)
@@ -2167,7 +2395,7 @@ def run_ytdlp(
             params["http_headers"] = merged_hdrs
         if disable_archive:
             params.pop("download_archive", None)
-        with yt_dlp.YoutubeDL(params) as ydl:
+        with ScopedYoutubeDL(params, scoped_groups=groups) as ydl:
             info = ydl.extract_info(fetch_url, download=False, process=False)
             if info is None:
                 if job.status == "skipped":  # yt-dlp found it in the download archive
@@ -2197,7 +2425,8 @@ def run_ytdlp(
                 info["entries"] = entries
                 urls = [e.get("url") for e in entries if e and e.get("_type") in ("url", "url_transparent")]
                 if o.expand_playlists and len(entries) > 1 and len(urls) == len(entries):
-                    child = dataclasses.replace(o, items="", subfolder=info.get("title") or info.get("id") or "playlist")
+                    child = dataclasses.replace(o, items="", subfolder=info.get("title") or info.get("id") or "playlist",
+                                                headers=child_headers(o.headers, job.url, urls))
                     titles = {unwrap_url(e["url"]): e.get("title") or "" for e in entries if e.get("url")}
                     kids = mgr.add(urls, child, parent=job.id, front=True, titles=titles)
                     if not job.thumbnail:
@@ -2268,14 +2497,24 @@ def run_gallery(job: Job, gentle: bool = False):
         cmd += ["-o", f"headers.Referer={o.referer}"]
     if o.rate_limit:
         cmd += ["--limit-rate", o.rate_limit]
-    if job.proxy:
-        cmd += ["--proxy", job.proxy]
+    effective_proxy = _proxy_for(job)
+    if effective_proxy:
+        cmd += ["--proxy", effective_proxy]
     if o.polite and polite_group(job.url):
         cmd += ["--sleep", "1.5-4", "--sleep-request", "1.5-3"]  # human-ish pace through a profile
     cmd.append(job.url)
 
     try:
-        return _gallery_proc(job, cmd)
+        _gallery_proc(job, cmd)
+        if job.status == "done":
+            if o.compat:
+                for i, f in enumerate(list(job.files)):
+                    if Path(f).suffix.lower() in _VIDEO_COMPAT_EXTS:
+                        job.files[i] = make_compatible(job, f)
+            if o.image_format != "original":
+                for i, f in enumerate(list(job.files)):
+                    job.files[i] = convert_image(job, f, o.image_format)
+            _image_thumb(job)
     finally:
         login_cm.__exit__(None, None, None)  # delete the private cookies copy
 
@@ -2340,6 +2579,16 @@ def _eta(s: str | None) -> int | None:
     return total
 
 
+class _ManifestRedirect(Exception):
+    """Raised when a direct download URL actually returned an HLS (#EXTM3U) or DASH (<MPD) manifest."""
+
+    def __init__(self, url: str, body: str = "", kind: str = "hls"):
+        super().__init__(url)
+        self.url = url
+        self.body = body
+        self.kind = kind
+
+
 def run_direct(
     job: Job,
     mgr: Manager | None = None,
@@ -2349,9 +2598,17 @@ def run_direct(
     extra_headers: dict | None = None,
     dest_site: str | None = None,
     title_override: str | None = None,
+    fallback_url: str = "",
 ):
     o = job.opts
-    effective_url = target_url or resolve_file_host(job.url) or job.url
+    raw_target = target_url or resolve_file_host(job.url) or job.url
+    effective_url = raw_target
+    fb_url = fallback_url
+    if o.upgrade_images and not fb_url:
+        upgraded = upgrade_image_url(raw_target)
+        if upgraded and upgraded != raw_target:
+            effective_url = upgraded
+            fb_url = raw_target
     site = site_key(job.url)
     out = Path(target_dir(o, job.url, dest_site))
     if o.subfolder and o.folders != "none":  # e.g. everything from one page goes in a folder named after it
@@ -2363,19 +2620,72 @@ def run_direct(
         job.title = title_override
     if not job.title:
         job.title = o.title or urllib.parse.unquote(urllib.parse.urlparse(effective_url).path.rsplit("/", 1)[-1]) or job.url
+
+    def _fetch_one(fetch_target: str, cookie_file: str | None):
+        if job.tool == "aria2c":
+            _direct_aria2_with_fallback(
+                job, out, mgr, o, site, url=fetch_target, cookie_file=cookie_file, extra_headers=extra_headers,
+                scope_url=raw_target,
+            )
+        else:
+            _direct_http(job, out, url=fetch_target, cookie_file=cookie_file, extra_headers=extra_headers,
+                         scope_url=raw_target)
+
     with login_for(o) as (login_cookie, _browser):
         cookie_file = extra_cookie_file or login_cookie
         try:
-            if job.tool == "aria2c":
-                _direct_aria2_with_fallback(
-                    job, out, mgr, o, site, url=effective_url, cookie_file=cookie_file, extra_headers=extra_headers
-                )
-            else:
-                _direct_http(job, out, url=effective_url, cookie_file=cookie_file, extra_headers=extra_headers)
-            if job.status == "done" and o.compat and o.mode != "direct":
-                for i, f in enumerate(list(job.files)):
-                    if Path(f).suffix.lower() in _VIDEO_COMPAT_EXTS:
-                        job.files[i] = make_compatible(job, f)
+            try:
+                _fetch_one(effective_url, cookie_file)
+            except _ManifestRedirect as mr:
+                job.note("[grab] link returned a streaming manifest -> switching to yt-dlp")
+                job.files.clear()
+                job.progress = None
+                if mr.body:
+                    ext = "mpd" if mr.kind == "dash" else "m3u8"
+                    # yt-dlp reads this copy through file://: a playlist naming local files/paths is refused
+                    resolved = safe_manifest(mr.body, mr.url, mr.kind)
+                    with tempfile.TemporaryDirectory(prefix="grab-manifest-") as tmpdir:
+                        mpath = Path(tmpdir) / f"manifest.{ext}"
+                        mpath.write_text(resolved, encoding="utf-8")
+                        run_ytdlp(
+                            job, mgr,
+                            target_url=mpath.as_uri(),
+                            out_site_key=dest_site,
+                            extra_cookie_file=cookie_file,
+                            extra_headers=extra_headers,
+                            scope_url=effective_url,
+                            title_override=title_override or o.title or None,
+                            allow_file_urls=True,
+                        )
+                else:
+                    run_ytdlp(
+                        job, mgr,
+                        target_url=mr.url,
+                        out_site_key=dest_site,
+                        extra_cookie_file=cookie_file,
+                        extra_headers=extra_headers,
+                        scope_url=effective_url,
+                        title_override=title_override or o.title or None,
+                    )
+                return
+            except DownloadCancelled:
+                raise
+            except Exception as primary_err:  # noqa: BLE001
+                if fb_url and fb_url != effective_url and not job.cancel_event.is_set():
+                    job.note(f"[grab] upgraded URL failed ({_clean_err(primary_err)}), falling back to original URL")
+                    job.files.clear()
+                    job.progress = None
+                    _fetch_one(fb_url, cookie_file)
+                else:
+                    raise
+            if job.status == "done":
+                if o.compat and o.mode != "direct":
+                    for i, f in enumerate(list(job.files)):
+                        if Path(f).suffix.lower() in _VIDEO_COMPAT_EXTS:
+                            job.files[i] = make_compatible(job, f)
+                if o.image_format != "original":
+                    for i, f in enumerate(list(job.files)):
+                        job.files[i] = convert_image(job, f, o.image_format)
         finally:
             _image_thumb(job)
 
@@ -2398,8 +2708,13 @@ def _direct_aria2_with_fallback(
     url: str | None = None,
     cookie_file: str | None = None,
     extra_headers: dict | None = None,
+    scope_url: str = "",
 ):
     """aria2c with many connections, then 1 connection (some servers refuse more), then plain HTTP."""
+    if scoped_for(url or job.url, _scoped_groups(job, extra_headers, scope_url or url or job.url)):
+        # aria2c would send the tokens to every host it is redirected to; plain HTTP sends them to their own only
+        job.tool, job.strategy = "http", "plain HTTP"
+        return _direct_http(job, out, url=url, cookie_file=cookie_file, extra_headers=extra_headers, scope_url=scope_url)
     err = None
     first = 1 if (mgr and o.smart and mgr.learned.get("direct:" + site) == "one-connection") else max(1, min(16, o.aria2_conns))
     for conns in dict.fromkeys((first, 1)):
@@ -2410,7 +2725,7 @@ def _direct_aria2_with_fallback(
                 if mgr and o.smart:
                     mgr.learn("direct:" + site, "one-connection")
             return
-        except DownloadCancelled:
+        except (DownloadCancelled, _ManifestRedirect):
             raise
         except Exception as e:  # noqa: BLE001 - some servers refuse many connections; back off
             err = e
@@ -2419,8 +2734,8 @@ def _direct_aria2_with_fallback(
     job.tool = "http"
     job.strategy = "plain HTTP"
     try:
-        return _direct_http(job, out, url=url, cookie_file=cookie_file, extra_headers=extra_headers)
-    except DownloadCancelled:
+        return _direct_http(job, out, url=url, cookie_file=cookie_file, extra_headers=extra_headers, scope_url=scope_url)
+    except (DownloadCancelled, _ManifestRedirect):
         raise
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(f"{err}; plain HTTP: {e}") from None
@@ -2436,9 +2751,10 @@ def _direct_aria2(
     extra_headers: dict | None = None,
 ):
     o = job.opts
-    hdrs = _headers(o)
+    require_web_url(url or job.url)
+    hdrs = _headers(o)  # tokens aren't passed on aria2c's command line (_direct_aria2_with_fallback keeps them off it)
     if extra_headers:
-        hdrs.update(extra_headers)
+        hdrs.update(plain_headers(extra_headers))
     n = str(conns)
     job.stage = f"downloading ({conns} connection{'s' if conns > 1 else ''})"
     cmd = [ARIA2C, f"-x{n}", f"-s{n}", "-k1M", "-c", "--file-allocation=none", "--summary-interval=1",
@@ -2450,8 +2766,9 @@ def _direct_aria2(
         cmd.append(f"--max-download-limit={o.rate_limit}")
     if cookie_file:
         cmd.append(f"--load-cookies={cookie_file}")
-    if job.proxy:
-        cmd.append(f"--all-proxy={job.proxy}")
+    effective_proxy = _proxy_for(job)
+    if effective_proxy:
+        cmd.append(f"--all-proxy={effective_proxy}")
     cmd.append(url or job.url)
     job.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf, tail = b"", collections.deque(maxlen=20)
@@ -2493,16 +2810,35 @@ def _direct_aria2(
         raise RuntimeError(f"aria2c: {re.sub(r'^\d+\s*', '', detail) or f'exit code {rc}'}")
     if job.files:
         saved = Path(job.files[-1])
-        if saved.is_file() and saved.stat().st_size <= 512 * 1024:
+        if saved.is_file():
+            sz = saved.stat().st_size
             with saved.open("rb") as f:
-                head = f.read(4096).lstrip().lower()
-            if head.startswith((b"<!doctype html", b"<html")):
+                head = f.read(4096)
+            low_head = head.lstrip().lower()
+            if sz <= 512 * 1024 and low_head.startswith((b"<!doctype html", b"<html")):
                 is_gdrive = bool(extract_google_drive_confirm(saved.read_text("utf-8", "replace"), url or job.url))
                 if job.opts.mode != "direct" or is_gdrive:
                     saved.unlink(missing_ok=True)
                     job.files.clear()
                     job.status, job.progress = "downloading", None
                     raise RuntimeError("aria2c received an HTML page instead of file")
+            if low_head.startswith(b"#extm3u") or (b"<mpd" in low_head[:512]):
+                m_body = saved.read_text("utf-8", "replace") if sz <= 2 * 1024 * 1024 else ""
+                m_kind = "hls" if low_head.startswith(b"#extm3u") else "dash"
+                saved.unlink(missing_ok=True)
+                job.files.clear()
+                raise _ManifestRedirect(url or job.url, body=m_body, kind=m_kind)
+            bad = not_media_reason(saved.name, head, sz)
+            if bad:
+                saved.unlink(missing_ok=True)
+                job.files.clear()
+                raise RuntimeError(bad)
+            fixed_name = correct_media_ext(saved.name, head[:512])
+            if fixed_name and fixed_name != saved.name:
+                new_path = saved.with_name(fixed_name)
+                if not new_path.exists():
+                    saved.rename(new_path)
+                    job.files[-1] = str(new_path)
     job.status, job.progress, job.stage = "done", 100.0, ""
 
 
@@ -2542,11 +2878,22 @@ def _has_file_ext(name: str) -> bool:
 
 def _pick_download_name(raw_name: str, final_url: str, title: str, ctype: str) -> str:
     url_tail = urllib.parse.unquote(urllib.parse.urlparse(final_url).path.rstrip("/").rsplit("/", 1)[-1])
+    clean_title = title.strip() if title and not title.startswith(("http://", "https://")) else ""
+    title_stem = clean_title.rpartition(".")[0] if _has_file_ext(clean_title) else clean_title
+    url_stem, url_dot, url_ext = url_tail.rpartition(".")
+    raw_stem, raw_dot, raw_ext = (raw_name or "").rpartition(".")
+    # If the server/URL filename is generic ("video.mp4", "720p.mp4", "a8f9c03e.mp4") and we have a real title,
+    # save under the real title so downloads stay recognizable (never duplicating extensions).
+    if title_stem and not _is_opaque_stem(title_stem):
+        if raw_name and _is_opaque_stem(raw_stem) and raw_dot and len(raw_ext) <= 6 and title_stem.lower() != raw_stem.lower():
+            raw_name = f"{title_stem}.{raw_ext}"
+        elif not raw_name and url_dot and _has_file_ext(url_tail) and _is_opaque_stem(url_stem) and title_stem.lower() != url_stem.lower():
+            url_tail = f"{title_stem}.{url_ext}"
     name = (
         raw_name
         or (url_tail if _has_file_ext(url_tail) else "")
-        or (title if _has_file_ext(title) else "")
-        or title          # an opaque CDN id ("a3f9c0…") makes a worse name than the page's title
+        or (clean_title if _has_file_ext(clean_title) else "")
+        or clean_title    # an opaque CDN id ("a3f9c0…") makes a worse name than the page's title
         or url_tail
         or "download"
     )
@@ -2612,13 +2959,19 @@ def _write_http_stream(
                     job.eta = int((total - done) / job.speed) if job.speed else None
         with open(tmp, "rb") as f:
             head = f.read(4096)
-        bad = not_media_reason(dest.name, head, done) if job.opts.filename else ""
-        if bad:  # a picked file that came back empty, or as an error message: fail, don't keep "video.mp4" of nothing
+        low_head = head.lstrip().lower()
+        if low_head.startswith(b"#extm3u") or (b"<mpd" in low_head[:512]):
+            m_body = tmp.read_text("utf-8", "replace") if done <= 2 * 1024 * 1024 else ""
+            m_kind = "hls" if low_head.startswith(b"#extm3u") else "dash"
+            tmp.unlink(missing_ok=True)
+            raise _ManifestRedirect(final_url or job.url, body=m_body, kind=m_kind)
+        bad = not_media_reason(dest.name, head, done)
+        if bad:  # an empty file or HTML/JSON error message: fail, don't keep a broken "video.mp4" / "photo.jpg"
             tmp.unlink(missing_ok=True)
             raise RuntimeError(bad)
-        ext = missing_media_ext(dest.name, head[:512])   # a CDN link with no extension: name it by what it is
-        if ext:
-            dest = dest.with_name(f"{dest.name}.{ext}")
+        fixed_name = correct_media_ext(dest.name, head[:512])   # missing ext OR mismatched image ext (e.g. WebP at .jpg)
+        if fixed_name and fixed_name != dest.name:
+            dest = dest.with_name(fixed_name)
             if dest.exists():
                 tmp.unlink(missing_ok=True)
                 job.status, job.stage = "skipped", "already downloaded"
@@ -2640,20 +2993,30 @@ def _direct_http(
     url: str | None = None,
     cookie_file: str | None = None,
     extra_headers: dict | None = None,
+    scope_url: str = "",
 ):
-    fetch_url = url or job.url
-    hdrs = _headers(job.opts)
+    fetch_url = require_web_url(url or job.url)  # never file:// or anything else that isn't the web
+    base_hdrs = _headers(job.opts)
     if extra_headers:
-        hdrs.update(extra_headers)
+        base_hdrs.update(plain_headers(extra_headers))
+    groups = _scoped_groups(job, extra_headers, scope_url or fetch_url)
+    scoped_names = {k for h, _u in groups for k in h}
+
+    def hdrs_for(target: str) -> dict:
+        """Plain headers for any address; the tokens only for their own host."""
+        return {**base_hdrs, **scoped_for(target, groups)}
+
+    effective_proxy = _proxy_for(job)
     handlers = [
-        urllib.request.ProxyHandler({"http": job.proxy, "https": job.proxy} if job.proxy else {}),
+        urllib.request.ProxyHandler({"http": effective_proxy, "https": effective_proxy} if effective_proxy else {}),
         urllib.request.HTTPCookieProcessor(_cookiejar_from_file(cookie_file)),
+        ScopedRedirectHandler(scoped_names),  # replaces the default redirect handler: no tokens to other hosts
     ]
     opener = urllib.request.build_opener(*handlers)
     try:
         cur = fetch_url
         for _ in range(2):
-            req = urllib.request.Request(cur, headers=hdrs)
+            req = urllib.request.Request(cur, headers=hdrs_for(cur))
             with opener.open(req, timeout=30) as r:
                 raw_name = _filename_from_cd(r.headers.get("Content-Disposition", ""))
                 total = int(r.headers.get("Content-Length") or 0) or None
@@ -2664,9 +3027,9 @@ def _direct_http(
                 )
                 if not nxt or nxt == cur:
                     return
-                cur = nxt
+                cur = require_web_url(nxt)
         raise RuntimeError("Server returned an HTML confirmation page instead of media")
-    except DownloadCancelled:
+    except (DownloadCancelled, _ManifestRedirect):
         raise
     except Exception as urllib_err:  # noqa: BLE001
         if job.cancel_event.is_set() or (
@@ -2683,10 +3046,24 @@ def _direct_http(
                     sess.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
                 except Exception:  # noqa: BLE001
                     pass
-        proxies = {"http": job.proxy, "https": job.proxy} if job.proxy else None
+        proxies = {"http": effective_proxy, "https": effective_proxy} if effective_proxy else None
+
+        def get(target: str):
+            """GET that follows redirects itself, so tokens are only sent to the host they belong to."""
+            for _hop in range(8):
+                resp = sess.get(target, headers=hdrs_for(target), timeout=30, stream=True, proxies=proxies,
+                                allow_redirects=False)
+                loc = resp.headers.get("location") or resp.headers.get("Location")
+                if resp.status_code in (301, 302, 303, 307, 308) and loc:
+                    resp.close()
+                    target = require_web_url(urllib.parse.urljoin(target, loc))
+                    continue
+                return resp
+            raise RuntimeError("too many redirects")
+
         cur = fetch_url
         for _ in range(2):
-            resp = sess.get(cur, headers=hdrs, timeout=30, stream=True, proxies=proxies, allow_redirects=True)
+            resp = get(cur)
             try:
                 if resp.status_code >= 400:
                     raise RuntimeError(f"HTTP Error {resp.status_code}")
@@ -2697,7 +3074,7 @@ def _direct_http(
                 nxt = _write_http_stream(job, out, raw_name, total, ctype, resp.iter_content(), final_url=resp.url)
                 if not nxt or nxt == cur:
                     return
-                cur = nxt
+                cur = require_web_url(nxt)
             finally:
                 try:
                     resp.close()
@@ -2730,9 +3107,6 @@ def human_eta(s) -> str:
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
 
 
-_SECRET_HEADERS = ("cookie", "authorization", "proxy-authorization", "x-csrf-token")
-
-
 def job_details(job: Job) -> str:
     """Everything needed to see why a download failed, as plain text to paste somewhere. Login cookies and
     other secrets are never included (only where the login came from)."""
@@ -2747,7 +3121,7 @@ def job_details(job: Job) -> str:
             return "not installed"
     o = job.opts
     when = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else "-"  # noqa: E731
-    headers = {k: ("(hidden)" if k.lower() in _SECRET_HEADERS else v) for k, v in (o.headers or {}).items()}
+    headers = {k: (v if is_plain_header(k) else "(hidden)") for k, v in (o.headers or {}).items()}
     login = o.cookies_browser or ("your cookies.txt" if o.cookies_file else "none")
     lines = [
         f"Grab {__version__} · yt-dlp {yt_dlp.version.__version__} · gallery-dl {version('gallery-dl')} · "

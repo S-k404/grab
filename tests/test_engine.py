@@ -377,3 +377,74 @@ def test_polite_mode_off_runs_in_parallel(site, out, monkeypatch):
     mgr.cancel()
     while not mgr.idle():
         time.sleep(0.1)
+
+
+# ---------------------------------------------------------------- titles, image pipeline, auto-fix & fallbacks
+
+def test_opaque_filenames_use_real_title_and_preserve_descriptive_names():
+    assert core._pick_download_name("video.mp4", "https://cdn.example/video.mp4", "Amazing Documentary", "video/mp4") == "Amazing Documentary.mp4"
+    assert core._pick_download_name("1080p.mp4", "https://cdn.example/1080p.mp4", "Amazing Documentary", "video/mp4") == "Amazing Documentary.mp4"
+    assert core._pick_download_name("master.mp4", "https://cdn.example/master.mp4", "Amazing Documentary.mp4", "video/mp4") == "Amazing Documentary.mp4"
+    assert core._pick_download_name("a8f9c03e1b2c3d4e.mp4", "https://cdn.example/a8f9c03e1b2c3d4e.mp4", "Amazing Documentary", "video/mp4") == "Amazing Documentary.mp4"
+    # Descriptive filename is kept intact
+    assert core._pick_download_name("My Descriptive Clip.mp4", "https://cdn.example/x.mp4", "Page Title", "video/mp4") == "My Descriptive Clip.mp4"
+    # batch_names replaces opaque video filenames with real hints, while keeping descriptive names
+    names = core.batch_names(
+        [("https://cdn.example/720p.mp4", "video"), ("https://cdn.example/ep1.mp4", "video")],
+        hints={"https://cdn.example/720p.mp4": "Real Episode Title", "https://cdn.example/ep1.mp4": "Ignored Hint"},
+    )
+    assert names["https://cdn.example/720p.mp4"] == "Real Episode Title.mp4"
+    assert names["https://cdn.example/ep1.mp4"] == "ep1.mp4"
+
+
+def test_naming_styles():
+    assert "%(uploader" in core.name_pattern(Options(naming="uploader"))
+    assert "%(upload_date" in core.name_pattern(Options(naming="date"))
+    assert "[%(id)" not in core.name_pattern(Options(naming="clean"))
+    assert "[%(id)" in core.name_pattern(Options(naming="default"))
+
+
+def test_image_conversion_and_animated_gif_preservation(site, media, out):
+    (job,) = run([f"{site}/files/pics/big.png"], out, mode="direct", aria2=False, image_format="jpg", archive=False)
+    assert job.status == "done", job.error
+    saved = Path(job.files[-1])
+    assert saved.suffix == ".jpg" and saved.read_bytes().startswith(b"\xff\xd8\xff")
+    assert not (saved.parent / "big.png").exists()
+
+    # Animated GIFs stay untouched even when image_format="jpg"
+    anim_copy = out / "anim.gif"
+    anim_copy.write_bytes((media / "files/pics/anim.gif").read_bytes())
+    kept = core.convert_image(job, str(anim_copy), "jpg")
+    assert kept == str(anim_copy) and anim_copy.is_file()
+
+
+def test_webp_ext_fix_manifest_redirect_and_fallback_url(site, out):
+    # 1. WebP bytes served at a .jpg URL -> automatically renamed to .webp
+    (j_webp,) = run([f"{site}/webp-as-jpg/photo.jpg"], out / "webp", mode="direct", aria2=False, archive=False)
+    assert j_webp.status == "done", j_webp.error
+    assert Path(j_webp.files[-1]).name == "photo.webp"
+
+    # 2. Direct .mp4 link that actually returns an HLS #EXTM3U playlist -> auto-switches to yt-dlp
+    (j_hls,) = run([f"{site}/hls-as-mp4/stream.mp4"], out / "hls", mode="direct", aria2=False, title="Stream Redirected", archive=False)
+    assert j_hls.status == "done", j_hls.error
+    assert duration(j_hls.files[-1]) > 5.0
+
+    # 3. Direct download with fallback_url: primary 404 falls back cleanly to original URL
+    mgr = Manager(1)
+    j_fb = core.Job(url=f"{site}/does-not-exist.png", opts=Options(out_dir=str(out / "fb"), mode="direct", aria2=False, archive=False))
+    core.run_direct(j_fb, mgr, fallback_url=f"{site}/files/pics/big.png")
+    assert j_fb.status == "done" and Path(j_fb.files[-1]).read_bytes().startswith(b"\x89PNG")
+
+    # 4. Direct download returning an HTML page (even without opts.filename) fails cleanly instead of saving garbage
+    (j_wall,) = run([f"{site}/walled/photo.jpg"], out / "wall", mode="direct", aria2=False, archive=False)
+    assert j_wall.status == "error"
+    assert not [f for f in (out / "wall").rglob("*") if f.is_file()]
+
+
+def test_smart_autofix_new_strategies():
+    for key in ("ipv4", "ffmpeg_hls", "safari"):
+        assert key in core.STRATEGIES
+    stream_job = core.Job(url="https://example.com/master.m3u8", opts=Options())
+    net = ladder("network", stream_job, [])
+    assert "ipv4" in net and "ffmpeg_hls" in net and "safari" in net
+    assert "ffmpeg_hls" in ladder("format", stream_job, [])

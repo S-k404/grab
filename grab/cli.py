@@ -12,7 +12,9 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .core import BROWSERS, MODES, QUALITIES, Manager, Options, human_bytes, human_eta, parse_urls, tool_status
+from .safety import check_proxy
+from .core import (BROWSERS, IMAGE_FORMATS, MODES, NAMING_STYLES, QUALITIES, Manager, Options, human_bytes,
+                   human_eta, parse_urls, tool_status)
 
 COLORS = {"done": "\033[32m", "skipped": "\033[36m", "error": "\033[31m", "cancelled": "\033[33m",
           "running": "\033[1m", "queued": "\033[2m"}
@@ -38,6 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-q", "--quality", choices=QUALITIES, default="best", help="max video height")
     p.add_argument("--container", choices=("mp4", "mkv", "webm"), default="mp4")
     p.add_argument("--audio-format", choices=("m4a", "mp3", "opus", "flac", "wav"), default="m4a")
+    p.add_argument("--image-format", choices=IMAGE_FORMATS, default="original",
+                   help="convert WebP/AVIF/HEIC images to png, jpg, or webp (or keep original)")
+    p.add_argument("--no-upgrade-images", action="store_true", help="don't rewrite CDN thumbnail URLs to full-size originals")
+    p.add_argument("--naming", choices=NAMING_STYLES, default="default", help="filename pattern style")
+    p.add_argument("--proxy", default="", help="HTTP or SOCKS5 proxy URL (e.g. http://127.0.0.1:8080)")
+    p.add_argument("--deep", action="store_true", help="force headless browser network + DOM extraction directly")
     p.add_argument("--subs", action="store_true", help="download + embed English subtitles")
     p.add_argument("--sub-langs", default="", help="subtitle languages to embed, e.g. en,es or all")
     p.add_argument("--clip", default="", metavar="FROM-TO", help="only this part, e.g. 1:20-2:45 (or 90- for 'to the end')")
@@ -97,6 +105,11 @@ def options_from_args(args) -> Options:
         if ":" in h:
             k, v = h.split(":", 1)
             headers[k.strip()] = v.strip()
+    try:
+        proxy = check_proxy(args.proxy)
+    except ValueError as e:
+        print(f"grab: --proxy: {e}", file=sys.stderr)
+        raise SystemExit(2) from None
     return Options(
         out_dir=str(Path(args.out).expanduser()), mode=args.mode, quality=args.quality,
         container=args.container, audio_format=args.audio_format, subtitles=args.subs,
@@ -106,6 +119,8 @@ def options_from_args(args) -> Options:
         expand_playlists=not args.no_expand, rate_limit=args.limit_rate, items=args.items,
         aria2_streams=args.aria2_streams, smart=not args.no_smart, folders="none" if args.flat else "site",
         clip=args.clip, compat=not args.original, sponsorblock=not args.no_sponsorblock, sub_langs=args.sub_langs,
+        image_format=args.image_format, upgrade_images=not args.no_upgrade_images,
+        naming=args.naming, proxy_url=proxy, deep_extract=args.deep,
     )
 
 

@@ -15,6 +15,7 @@ import yt_dlp
 
 from .core import Options, classify, friendly_name, login_for, prefers_gallery, site_folder, state_dir, unwrap_url
 from .extract import ExtractionResult, extract_media, is_threads_url, resolve_file_host
+from .safety import ScopedYoutubeDL, check_proxy, plain_headers, safe_manifest, split_headers
 
 CODECS = {"avc1": "H.264", "avc3": "H.264", "h264": "H.264", "hev1": "HEVC", "hvc1": "HEVC", "hevc": "HEVC",
           "av01": "AV1", "vp09": "VP9", "vp9": "VP9", "vp8": "VP8"}
@@ -82,8 +83,10 @@ def _inspect_extracted(url: str, res: ExtractionResult, o: Options, base_cookie:
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
-            "http_headers": {**(item.headers or {}), "Referer": o.referer or url},
+            "http_headers": {**plain_headers(item.headers), "Referer": o.referer or url},
         }
+        # tokens captured with this file go to its own host only (a probe never follows them elsewhere)
+        scoped = [(split_headers(item.headers)[1], item.url or url)]
         if cookie_use:
             probe_params["cookiefile"] = cookie_use
 
@@ -91,9 +94,10 @@ def _inspect_extracted(url: str, res: ExtractionResult, o: Options, base_cookie:
         if item.dash_xml:
             with tempfile.TemporaryDirectory(prefix="grab-an-mpd-") as td:
                 mpd = Path(td) / "manifest.mpd"
-                mpd.write_text(item.dash_xml, encoding="utf-8")
                 try:
-                    with yt_dlp.YoutubeDL({**probe_params, "enable_file_urls": True}) as ydl:
+                    # read through file://, so first make sure the playlist points at the web only
+                    mpd.write_text(safe_manifest(item.dash_xml, item.url or url, "dash"), encoding="utf-8")
+                    with ScopedYoutubeDL({**probe_params, "enable_file_urls": True}, scoped_groups=scoped) as ydl:
                         info = ydl.extract_info(mpd.as_uri(), download=False)
                 except Exception:  # noqa: BLE001
                     info = None
@@ -106,7 +110,7 @@ def _inspect_extracted(url: str, res: ExtractionResult, o: Options, base_cookie:
                     from yt_dlp.networking.impersonate import ImpersonateTarget
                     p["impersonate"] = ImpersonateTarget.from_str(imp)
                 try:
-                    with yt_dlp.YoutubeDL(p) as ydl:
+                    with ScopedYoutubeDL(p, scoped_groups=scoped) as ydl:
                         info = ydl.extract_info(probe_url, download=False)
                     if info:
                         break
@@ -196,20 +200,22 @@ class _SilentLog:
     def error(self, msg): pass
 
 
-def analyze(url: str, o: Options) -> dict:
+def analyze(url: str, o: Options, *, deep: bool = False) -> dict:
     url = unwrap_url(url)
-    if prefers_gallery(url):
+    if prefers_gallery(url) and not deep:
         return {"kind": "profile", "title": friendly_name(url), "site": site_folder(url), "url": url}
     params = {"quiet": True, "no_warnings": True, "skip_download": True, "extract_flat": "in_playlist",
               "noplaylist": False, "logger": _SilentLog()}
     if o.referer:
         params["http_headers"] = {"Referer": o.referer}
+    if o.proxy_url:
+        params["proxy"] = check_proxy(o.proxy_url)
     with login_for(o) as (cookie_file, browser):
         if browser:
             params["cookiesfrombrowser"] = browser
         if cookie_file:
             params["cookiefile"] = cookie_file
-        if not is_threads_url(url) and not resolve_file_host(url):
+        if not deep and not is_threads_url(url) and not resolve_file_host(url):
             try:
                 with yt_dlp.YoutubeDL(params) as ydl:
                     info = ydl.extract_info(url, download=False)
@@ -218,13 +224,19 @@ def analyze(url: str, o: Options) -> dict:
             except Exception as yt_err:  # noqa: BLE001
                 if classify(str(yt_err)) in ("gone", "bot"):
                     raise
-                res = extract_media(url, mode=o.mode, cookie_file=cookie_file, referer=o.referer)
+                res = extract_media(
+                    url, mode=o.mode, cookie_file=cookie_file, referer=o.referer,
+                    proxy=o.proxy_url, upgrade_images=o.upgrade_images,
+                )
                 if res.drm and not res.items:
                     raise RuntimeError(f"{res.drm} — Grab can't download DRM-protected streams.") from None
                 if res.items:
                     return _inspect_extracted(url, res, o, cookie_file)
                 raise yt_err from None
-        res = extract_media(url, mode=o.mode, cookie_file=cookie_file, referer=o.referer)
+        res = extract_media(
+            url, mode=o.mode, cookie_file=cookie_file, referer=o.referer,
+            proxy=o.proxy_url, force_browser=deep, upgrade_images=o.upgrade_images,
+        )
         if res.drm and not res.items:
             raise RuntimeError(f"{res.drm} — Grab can't download DRM-protected streams.")
         if res.items:

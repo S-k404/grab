@@ -18,6 +18,8 @@ import urllib.request
 
 from websockets.sync.client import connect as ws_connect
 
+from .safety import clean_header_pairs, is_plain_header, is_web_url
+
 _BROWSER_SEM = threading.Semaphore(2)
 
 _CHROME_UA = (
@@ -36,11 +38,26 @@ _BROWSER_PATHS = (
 
 _BROWSER_NAMES = ("brave-browser", "google-chrome", "chromium", "chromium-browser", "microsoft-edge")
 
+_AD_HOSTS_RE = re.compile(
+    r"(^|\.)(doubleclick\.net|googlesyndication\.com|imasdk\.googleapis\.com|adnxs\.com|moatads\.com|"
+    r"spotxchange\.com|springserve\.com|innovid\.com|teads\.tv|2mdn\.net|taboola\.com|outbrain\.com|"
+    r"amazon-adsystem\.com|popads\.net|popcash\.net|propellerads\.com|exoclick\.com|juicyads\.com|"
+    r"trafficjunky\.net|hilltopads\.net|adsterra\.com|clickadu\.com|tsyndicate\.com|realsrv\.com)$",
+    re.IGNORECASE,
+)
+
+_AD_PATH_RE = re.compile(r"(/vast\b|/vmap\b|preroll|midroll|postroll|/ads/|storyboard|trickplay|\.bif(\?|$))", re.IGNORECASE)
+
 _INIT_STEALTH_JS = """
 (() => {
   try {
     Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
     window.__grabDrm = '';
+    // Prevent popups / false tabs / modal traps from stealing navigation or stalling extraction
+    window.open = function() { return null; };
+    window.alert = function() {};
+    window.confirm = function() { return true; };
+    window.prompt = function() { return null; };
     if (navigator.requestMediaKeySystemAccess) {
       const orig = navigator.requestMediaKeySystemAccess.bind(navigator);
       navigator.requestMediaKeySystemAccess = function(keySystem, configs) {
@@ -52,53 +69,163 @@ _INIT_STEALTH_JS = """
 })();
 """
 
-_TRIGGER_MEDIA_JS = """
+_TRIGGER_MEDIA_JS = r"""
 (() => {
   const roots = [document];
   const mediaEls = [];
+  const allEls = [];
   const walk = (root) => {
     for (const el of root.querySelectorAll('*')) {
+      allEls.push(el);
       if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') mediaEls.push(el);
-      if (el.shadowRoot) { roots.push(el.shadowRoot); walk(el.shadowRoot); }
+      if (el.shadowRoot && roots.length < 200) { roots.push(el.shadowRoot); walk(el.shadowRoot); }
+      if (allEls.length >= 12000) break;
     }
   };
   try { walk(document); } catch (_) {}
+
+  // Neutralize transparent full-screen clickjacking overlays that hijack clicks into ad popups
+  try {
+    const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+    for (const el of allEls) {
+      if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO' || el.tagName === 'IFRAME' || el.tagName === 'BODY' || el.tagName === 'HTML') continue;
+      const st = getComputedStyle(el);
+      if ((st.position === 'fixed' || st.position === 'absolute') && (Number(st.zIndex) || 0) >= 999) {
+        const r = el.getBoundingClientRect();
+        const isBig = r.width >= vw * 0.5 && r.height >= vh * 0.5;
+        const invisible = parseFloat(st.opacity || '1') <= 0.05 || (st.backgroundColor === 'rgba(0, 0, 0, 0)' && !el.querySelector('video, audio, img') && !(el.innerText || '').trim());
+        const isBlankLink = el.tagName === 'A' && el.getAttribute('target') === '_blank' && !el.querySelector('video');
+        if (isBig && (invisible || isBlankLink)) {
+          el.style.pointerEvents = 'none';
+          el.style.display = 'none';
+        }
+      }
+    }
+  } catch (_) {}
+
+  // Dismiss cookie consent / age-gate overlays gently if they block playback
+  try {
+    const gateRe = /^(accept( all)?|agree|i agree|allow( all)?|continue|enter|yes,? i am|proceed|got it|ok|dismiss|close)$/i;
+    for (const r of roots) {
+      for (const btn of r.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"]')) {
+        const txt = (btn.innerText || btn.value || btn.getAttribute('aria-label') || '').trim();
+        if (!txt || txt.length > 28 || !gateRe.test(txt)) continue;
+        const box = btn.getBoundingClientRect();
+        if (box.width < 20 || box.height < 16) continue;
+        const modal = btn.closest('dialog, [role="dialog"], [aria-modal="true"], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="age" i], [class*="modal" i], [class*="overlay" i], [class*="popup" i]');
+        if (modal) { try { btn.click(); } catch (_) {} break; }
+      }
+    }
+  } catch (_) {}
+
   const urls = [];
   let hasMedia = false;
   for (const el of mediaEls) {
-    const src = el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || '';
-    if (src && !src.startsWith('blob:') && !src.startsWith('data:')) {
-      urls.push({url: src, kind: el.tagName === 'AUDIO' ? 'audio' : 'video'});
+    const cands = [
+      el.currentSrc, el.getAttribute('src'), el.getAttribute('data-src'),
+      el.getAttribute('data-hls'), el.getAttribute('data-hls-url'), el.getAttribute('data-mp4'),
+      el.getAttribute('data-video'), el.getAttribute('data-stream'),
+      ...[...el.querySelectorAll('source')].map((s) => s.getAttribute('src') || s.getAttribute('data-src')),
+    ];
+    for (const src of cands) {
+      if (src && !src.startsWith('blob:') && !src.startsWith('data:')) {
+        try {
+          urls.push({url: new URL(src, document.baseURI).href, kind: el.tagName === 'AUDIO' ? 'audio' : 'video'});
+        } catch (_) {}
+      }
     }
     hasMedia = true;
     try { el.muted = true; el.play().catch(() => {}); } catch (_) {}
   }
-  if (!hasMedia) {
+
+  // Click play buttons even if a paused <video> exists (many players load the real stream only on play click)
+  const playing = mediaEls.some((el) => !el.paused && el.readyState >= 2);
+  if (!hasMedia || !playing) {
     const sel = 'button[aria-label*="play" i], [role="button"][aria-label*="play" i], '
-      + '.vjs-big-play-button, .plyr__control--overlaid, [data-testid*="play" i], .jw-display-icon-container';
+      + '.vjs-big-play-button, .plyr__control--overlaid, [data-testid*="play" i], .jw-display-icon-container, '
+      + '.fp-play, .art-state, .dplayer-play-icon, .play-button, .play-btn, .btn-play';
+    let clicked = 0;
     for (const r of roots) {
-      const btn = r.querySelector(sel);
-      if (btn) { try { btn.click(); } catch (_) {} break; }
+      for (const btn of r.querySelectorAll(sel)) {
+        const box = btn.getBoundingClientRect();
+        if (box.width < 12 || box.height < 12) continue;
+        // Never click a link that leaves the page
+        const a = btn.closest('a[href]');
+        if (a && a.getAttribute('href') && !/^(#|javascript:)/i.test(a.getAttribute('href'))) continue;
+        try { btn.click(); clicked++; } catch (_) {}
+        if (clicked >= 2) break;
+      }
+      if (clicked >= 2) break;
     }
   }
-  try { window.scrollBy(0, 300); } catch (_) {}
+
+  const images = [];
+  const seenImg = new Set();
+  const addImg = (u, w, h, alt) => {
+    if (!u || /^(data|blob|javascript):/i.test(u)) return;
+    try {
+      const abs = new URL(u, document.baseURI).href;
+      if (!/^https?:/.test(abs) || /\.svg(\?|#|$)/i.test(abs) || seenImg.has(abs)) return;
+      seenImg.add(abs);
+      images.push({url: abs, w: w || 0, h: h || 0, alt: String(alt || '').trim().slice(0, 140)});
+    } catch (_) {}
+  };
+  for (const r of roots) {
+    for (const img of r.querySelectorAll('img')) {
+      const w = img.naturalWidth || img.width || 0, h = img.naturalHeight || img.height || 0;
+      if ((w && w < 100) && (h && h < 100)) continue;
+      const a = img.closest('a[href]');
+      const href = a ? a.href : '';
+      const raw = (href && /\.(jpe?g|png|gif|webp|avif|bmp|tiff?|heic)(\?|#|$)/i.test(href) && !/\/wiki\/[^/?#]+:/.test(href))
+        ? href
+        : (img.getAttribute('data-orig-file') || img.getAttribute('data-large-file') || img.getAttribute('data-full-src')
+           || img.getAttribute('data-hi-res-src') || img.getAttribute('data-zoom-image')
+           || img.getAttribute('data-src') || img.getAttribute('data-original') || img.currentSrc || img.src || '');
+      addImg(raw, w, h, img.alt || img.title);
+    }
+  }
+
+  try { window.scrollBy(0, 450); } catch (_) {}
+  const h1 = (document.querySelector('h1')?.innerText || '').trim().slice(0, 160);
   return {
-    title: document.title || '',
+    title: document.title || h1 || '',
+    heading: h1,
     href: location.href,
     html: document.documentElement ? document.documentElement.outerHTML : '',
     drm: window.__grabDrm || '',
     urls,
+    images: images.slice(0, 200),
   };
 })();
 """
 
-_READ_DOM_JS = """
-(() => ({
-  title: document.title || '',
-  href: location.href,
-  html: document.documentElement ? document.documentElement.outerHTML : '',
-  drm: window.__grabDrm || '',
-}))();
+_READ_DOM_JS = r"""
+(() => {
+  const h1 = (document.querySelector('h1')?.innerText || '').trim().slice(0, 160);
+  const images = [];
+  const seen = new Set();
+  for (const img of document.querySelectorAll('img')) {
+    const w = img.naturalWidth || img.width || 0, h = img.naturalHeight || img.height || 0;
+    if ((w && w < 100) && (h && h < 100)) continue;
+    const raw = img.getAttribute('data-orig-file') || img.getAttribute('data-large-file') || img.getAttribute('data-full-src')
+      || img.getAttribute('data-src') || img.getAttribute('data-original') || img.currentSrc || img.src || '';
+    if (!raw || /^(data|blob):/i.test(raw)) continue;
+    try {
+      const abs = new URL(raw, document.baseURI).href;
+      if (!/^https?:/.test(abs) || /\.svg(\?|#|$)/i.test(abs) || seen.has(abs)) continue;
+      seen.add(abs);
+      images.push({url: abs, w, h, alt: String(img.alt || img.title || '').trim().slice(0, 140)});
+    } catch (_) {}
+  }
+  return {
+    title: document.title || h1 || '',
+    heading: h1,
+    href: location.href,
+    html: document.documentElement ? document.documentElement.outerHTML : '',
+    drm: window.__grabDrm || '',
+    images: images.slice(0, 200),
+  };
+})();
 """
 
 _SEGMENT_EXTS = (".ts", ".m4s", ".cmf", ".cmfv", ".cmfa")
@@ -106,14 +233,16 @@ _SEGMENT_EXTS = (".ts", ".m4s", ".cmf", ".cmfv", ".cmfa")
 
 @dataclass
 class SniffResult:
-    """Network streams, manifests, JSON payloads, DOM HTML, and cookies captured from a page."""
+    """Network streams, manifests, JSON payloads, DOM HTML, images, and cookies captured from a page."""
 
     url: str
     title: str = ""
+    heading: str = ""
     html: str = ""
     media_urls: list[dict] = field(default_factory=list)
     manifests: list[dict] = field(default_factory=list)
     json_payloads: list[dict] = field(default_factory=list)
+    images: list[dict] = field(default_factory=list)
     cookies_text: str = ""
     drm: str = ""
     live: bool = False
@@ -220,6 +349,9 @@ def _classify_response(url: str, mime: str, headers: dict, size: int) -> str | N
     ext = _ext_from_url(url) or _ext_from_disposition(disp)
     low_url = url.lower()
     if low_url.startswith(("data:", "blob:", "chrome:", "devtools:")):
+        return None
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if _AD_HOSTS_RE.search(host) or _AD_PATH_RE.search(low_url):
         return None
     if ext in _SEGMENT_EXTS or "init.mp4" in low_url or "init.m4s" in low_url:
         return None
@@ -351,7 +483,16 @@ class _CDPSession:
         return reply.get("result") or {}
 
 
-def _launch_browser(browser_bin: str, profile_dir: str, headers: dict | None) -> tuple[subprocess.Popen, int]:
+def _replayable_headers(raw) -> dict:
+    """The request headers worth replaying when Grab downloads what the page loaded: Referer/Origin and the
+    Authorization / X-... a player sends. Never cookies or the browser's own sec-ch/sec-fetch noise. (Grab
+    sends Authorization/X-... only to the host they were captured for.)"""
+    return clean_header_pairs(raw, allow=lambda n: n.lower() in ("referer", "origin", "authorization") or n.lower().startswith("x-"))
+
+
+def _launch_browser(
+    browser_bin: str, profile_dir: str, headers: dict | None, proxy: str = ""
+) -> tuple[subprocess.Popen, int]:
     """Launch headless Chromium with remote debugging on an ephemeral port."""
     ua = (headers or {}).get("User-Agent") or _CHROME_UA
     cmd = [
@@ -360,6 +501,7 @@ def _launch_browser(browser_bin: str, profile_dir: str, headers: dict | None) ->
         "--remote-debugging-port=0",
         f"--user-data-dir={profile_dir}",
         "--disable-blink-features=AutomationControlled",
+        "--disable-popup-blocking",
         "--no-first-run",
         "--no-default-browser-check",
         "--autoplay-policy=no-user-gesture-required",
@@ -367,8 +509,10 @@ def _launch_browser(browser_bin: str, profile_dir: str, headers: dict | None) ->
         "--disable-dev-shm-usage",
         "--window-size=1280,800",
         f"--user-agent={ua}",
-        "about:blank",
     ]
+    if proxy:
+        cmd.append(f"--proxy-server={proxy}")
+    cmd.append("about:blank")
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     port = 0
     deadline = time.monotonic() + 8.0
@@ -395,12 +539,13 @@ def sniff_page(
     url: str,
     cookie_file: str | Path | None = None,
     headers: dict | None = None,
-    timeout: float = 14.0,
+    timeout: float = 16.0,
     cancel_event: threading.Event | None = None,
     note=None,
+    proxy: str = "",
 ) -> SniffResult:
-    """Render *url* in headless Chromium/Helium and capture streams, manifests, JSON, DOM, and cookies."""
-    if headless_disabled():
+    """Render *url* in headless Chromium/Helium and capture streams, manifests, JSON, DOM, images, and cookies."""
+    if headless_disabled() or not is_web_url(url):  # never open file:// (a local file) in the page sniffer
         return SniffResult(url=url)
     browser_bin = find_browser()
     if not browser_bin:
@@ -415,7 +560,7 @@ def sniff_page(
     with _BROWSER_SEM, tempfile.TemporaryDirectory(prefix="grab-browser-", ignore_cleanup_errors=True) as profile_dir:
         proc: subprocess.Popen | None = None
         try:
-            proc, port = _launch_browser(browser_bin, profile_dir, headers)
+            proc, port = _launch_browser(browser_bin, profile_dir, headers, proxy=proxy)
             ws_url = _open_page_ws(port, url)
             with ws_connect(ws_url, max_size=32 * 1024 * 1024) as ws:
                 cdp = _CDPSession(ws)
@@ -429,9 +574,11 @@ def sniff_page(
                 })
                 cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": _INIT_STEALTH_JS})
 
+                # these go with EVERY request the page makes (ads, third parties), so only plain headers:
+                # tokens/Authorization never are set this way
                 extra_headers = {
                     k: v for k, v in (headers or {}).items()
-                    if k.lower() not in ("user-agent", "host", "content-length")
+                    if k.lower() not in ("user-agent", "host", "content-length") and is_plain_header(k)
                 }
                 if extra_headers:
                     cdp.call("Network.setExtraHTTPHeaders", {"headers": extra_headers})
@@ -506,25 +653,36 @@ def _collect_cdp_session(
         })
         last_activity = time.monotonic()
 
+    seen_images: set[str] = set()
+
+    def record_images(imgs: list[dict]):
+        for im in imgs or []:
+            u = im.get("url") or ""
+            if u and u not in seen_images:
+                seen_images.add(u)
+                res.images.append(im)
+
     def trigger_session(sid: str | None) -> None:
         nonlocal last_activity
         eval_res = cdp.call(
             "Runtime.evaluate",
             {"expression": _TRIGGER_MEDIA_JS, "returnByValue": True},
             session_id=sid,
-            timeout=2.0,
+            timeout=2.5,
         )
         drain_events()
         val = ((eval_res.get("result") or {}).get("value")) or {}
         if isinstance(val, dict):
             if sid is None:
                 res.title = val.get("title") or res.title
+                res.heading = val.get("heading") or res.heading
                 res.url = val.get("href") or res.url
                 res.html = val.get("html") or res.html
             if val.get("drm") and not res.drm:
                 res.drm = f"Encrypted stream ({val['drm']})"
             for item in val.get("urls") or []:
                 record_media(item.get("url", ""), item.get("kind", "video"))
+            record_images(val.get("images") or [])
         last_activity = time.monotonic()
 
     def drain_events():
@@ -537,11 +695,19 @@ def _collect_cdp_session(
 
             if method == "Target.attachedToTarget":
                 child_sid = params.get("sessionId")
+                target_info = params.get("targetInfo") or {}
+                # Immediately close any popup window/tab a clickjacked page tries to open
+                if target_info.get("type") == "page" and target_info.get("openerId"):
+                    tid = target_info.get("targetId")
+                    if tid:
+                        cdp.send("Target.closeTarget", {"targetId": tid})
+                    continue
                 if child_sid:
                     child_sessions.append(child_sid)
                     cdp.send("Network.enable", session_id=child_sid)
                     cdp.send("Page.enable", session_id=child_sid)
                     cdp.send("Runtime.enable", session_id=child_sid)
+                    cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": _INIT_STEALTH_JS}, session_id=child_sid)
             elif method == "Page.javascriptDialogOpening":
                 cdp.send("Page.handleJavaScriptDialog", {"accept": False}, session_id=sid)
             elif method == "Page.frameNavigated" and not sid:
@@ -565,18 +731,14 @@ def _collect_cdp_session(
                 req_url = req.get("url", "")
                 entry = requests_by_id.setdefault(req_id, {"url": req_url, "headers": {}})
                 entry["url"] = req_url or entry["url"]
-                for k, v in (req.get("headers") or {}).items():
-                    entry["headers"][k] = v
+                entry["headers"].update(_replayable_headers(req.get("headers")))
                 ext = _ext_from_url(req_url)
                 if ext in (".m3u8", ".mpd"):
                     last_activity = time.monotonic()
             elif method == "Network.requestWillBeSentExtraInfo":
                 req_id = params.get("requestId", "")
                 entry = requests_by_id.setdefault(req_id, {"url": "", "headers": {}})
-                for k, v in (params.get("headers") or {}).items():
-                    lk = k.lower()
-                    if lk.startswith(":") or lk in ("cookie", "host", "content-length"):
-                        continue
+                for k, v in _replayable_headers(params.get("headers")).items():
                     entry["headers"].setdefault(k, v)
             elif method == "Network.responseReceived":
                 req_id = params.get("requestId", "")
@@ -661,8 +823,13 @@ def _collect_cdp_session(
 
         # Finish promptly once load + media trigger finished and traffic/bodies settled
         quiet = now - last_activity
+        has_strong_media = bool(res.manifests) or any(
+            m.get("kind") == "stream" or (m.get("size") or 0) >= 500_000 for m in res.media_urls
+        )
         if triggered and not await_body and not pending_body:
-            if (res.media_urls or res.manifests) and quiet >= 1.0:
+            if has_strong_media and quiet >= 1.0:
+                break
+            if res.media_urls and quiet >= 2.2:
                 break
             if quiet >= 2.5 and load_fired_at is not None and (now - load_fired_at) >= 2.5:
                 break
@@ -673,8 +840,10 @@ def _collect_cdp_session(
     dom_val = ((dom_res.get("result") or {}).get("value")) or {}
     if isinstance(dom_val, dict):
         res.title = dom_val.get("title") or res.title
+        res.heading = dom_val.get("heading") or res.heading
         res.url = dom_val.get("href") or res.url
         if dom_val.get("html"):
             res.html = dom_val["html"]
         if dom_val.get("drm") and not res.drm:
             res.drm = f"Encrypted stream ({dom_val['drm']})"
+        record_images(dom_val.get("images") or [])

@@ -84,18 +84,33 @@ async function render() {
       : `<div class="empty">Nothing yet. Start playing the video, then open this again.<br>
          For YouTube, Reddit, X and other known sites, <b>Download this page</b> gives the best result.</div>`;
   } else {
-    $("#list").innerHTML = items.map((i, n) => `
+    $("#list").innerHTML = items.map((i, n) => {
+      const qSel = (!i.drm && i.variantsInfo?.length > 1)
+        ? `<div class="qrow"><select class="qsel" data-q="${n}" title="Choose stream quality">
+             <option value="">Best${i.maxHeight ? ` (${i.maxHeight}p)` : ""}</option>
+             ${i.variantsInfo.map((v) => `<option value="${v.height}p">${v.height}p</option>`).join("")}
+             <option value="audio">Audio only</option>
+           </select></div>`
+        : "";
+      return `
       <div class="item ${i.drm ? "drm" : ""}">
         <div class="k">${esc(i.label)}</div>
         <div class="u" title="${esc(i.url)}">${esc(new URL(i.url).hostname)} · ${esc(new URL(i.url).pathname.split("/").pop() || "/")}</div>
+        ${qSel}
         <div class="acts">
           <button data-copy="${n}" title="Copy stream link">Copy</button>
           <button class="go" data-go="${n}" ${i.drm ? "disabled" : ""}>Download</button>
         </div>
-      </div>`).join("");
+      </div>`;
+    }).join("");
     $("#list").onclick = (e) => {
       const go = e.target.closest("[data-go]"), cp = e.target.closest("[data-copy]");
-      if (go) sendIt(go, { url: items[Number(go.dataset.go)].url, direct: items[Number(go.dataset.go)].direct });
+      if (go) {
+        const idx = Number(go.dataset.go), item = items[idx];
+        const qVal = $("#list").querySelector(`[data-q="${idx}"]`)?.value || "";
+        const extra = qVal === "audio" ? { mode: "audio" } : qVal ? { quality: qVal } : {};
+        sendIt(go, { url: item.url, direct: item.direct, ...(item.reqHeaders ? { headers: item.reqHeaders } : {}), ...extra });
+      }
       if (cp) navigator.clipboard.writeText(items[Number(cp.dataset.copy)].url).then(() => { cp.textContent = "Copied"; });
     };
   }
@@ -139,14 +154,17 @@ $("#showAll").onclick = () => {
 };
 $("#otherList").onclick = (e) => {
   const go = e.target.closest("[data-ogo]"), cp = e.target.closest("[data-ocopy]");
-  if (go) sendIt(go, { url: others[Number(go.dataset.ogo)].url, direct: others[Number(go.dataset.ogo)].direct });
+  if (go) {
+    const o = others[Number(go.dataset.ogo)];
+    sendIt(go, { url: o.url, direct: o.direct, ...(o.reqHeaders ? { headers: o.reqHeaders } : {}) });
+  }
   if (cp) navigator.clipboard.writeText(others[Number(cp.dataset.ocopy)].url).then(() => { cp.textContent = "Copied"; });
 };
 $("#clear").onclick = async () => { await ask({ type: "clear", tabId: tab.id }); render(); };
 
 // everything on this page: every picture and video, to tick and download together
 let scanned = [], chosen = new Set(), kind = "all";
-const shown = () => pickItems(scanned, { kind, min: Number($("#minSize").value) });
+const shown = () => pickItems(scanned, { kind, min: Number($("#minSize").value), q: $("#eSearch")?.value || "" });
 const px = (i) => (i.w && i.h ? `${i.w}×${i.h}` : i.w || i.h ? `${i.w || i.h}px` : "");
 
 $("#scanBtn").disabled = !page.startsWith("http");
@@ -171,8 +189,19 @@ $("#kind").onclick = (e) => {
   drawGrid();
 };
 $("#minSize").onchange = () => drawGrid();
+$("#eSearch").oninput = () => drawGrid();
 $("#selAll").onclick = () => { shown().forEach((i) => chosen.add(i.url)); drawGrid(); };
 $("#selNone").onclick = () => { shown().forEach((i) => chosen.delete(i.url)); drawGrid(); };
+$("#copySel").onclick = () => {
+  const picked = shown().filter((i) => chosen.has(i.url));
+  const targets = picked.length ? picked : shown();
+  if (!targets.length) return;
+  navigator.clipboard.writeText(targets.map((i) => i.url).join("\n")).then(() => {
+    const b = $("#copySel"), old = b.textContent;
+    b.textContent = `Copied ${targets.length}`;
+    setTimeout(() => { b.textContent = old; }, 1800);
+  });
+};
 
 function drawGrid(error) {
   const list = shown();
@@ -182,12 +211,14 @@ function drawGrid(error) {
     <button class="tile ${chosen.has(i.url) ? "on" : ""}" data-n="${n}" data-url="${esc(i.url)}" title="${esc(i.name ? `${i.name}\n${i.url}` : i.url)}">
       ${i.kind === "image"
         ? `<img src="${esc(i.url)}" loading="lazy" referrerpolicy="no-referrer" alt="">`
-        : `<span class="vid"><b>▶</b>${esc(new URL(i.url).pathname.split("/").pop().slice(0, 40))}</span>`}
+        : i.kind === "stream"
+          ? `<span class="vid"><b>▶</b>${esc(i.name || "Stream")}</span>`
+          : `<span class="vid"><b>▶</b>${esc(new URL(i.url).pathname.split("/").pop().slice(0, 40))}</span>`}
       ${px(i) ? `<span class="dim">${px(i)}</span>` : ""}
       <span class="tick">✓</span>
     </button>`).join("")
     : `<div class="empty small" style="grid-column: 1 / -1">${esc(error || (scanned.length
-        ? "Nothing that big here. Try a smaller size."
+        ? ($("#eSearch")?.value.trim() ? "No items match that filter." : "Nothing that big here. Try a smaller size.")
         : "No pictures or videos found on this page."))}</div>`;
   $("#grid").onclick = (e) => {
     const t = e.target.closest(".tile");
@@ -354,6 +385,7 @@ function showCrawl(c) {
   if (c.reviewed) parts.push(`${c.reviewed} to check`);
   if (c.skipped) parts.push(`${c.skipped} too short`);
   if (c.old) parts.push(`${c.old} already had`);
+  if (c.popupsBlocked) parts.push(`${n(c.popupsBlocked, "popup")} blocked`);
   if (c.failed) parts.push(`${c.failed} failed`);
   $("#crawlState").textContent = running ? (c.real ? "running · real clicks" : "running") : "";
   $("#cInfo").textContent = running

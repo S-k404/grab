@@ -20,7 +20,7 @@ const MAX_SOFT_SEGMENT = 8 * 1024 * 1024;
 // sites Grab already understands from the page link (better titles, all qualities, audio merged)
 const NATIVE_HOSTS = /(^|\.)(googlevideo\.com|youtube\.com|ytimg\.com|ggpht\.com)$/i;
 // ad / tracking players whose clips nobody wants
-const AD_HOSTS = /(doubleclick\.net|googlesyndication\.com|imasdk\.googleapis\.com|adnxs\.com|moatads\.com|spotxchange\.com|springserve\.com|innovid\.com|teads\.tv|2mdn\.net)/i;
+const AD_HOSTS = /(doubleclick\.net|googlesyndication\.com|imasdk\.googleapis\.com|adnxs\.com|moatads\.com|spotxchange\.com|springserve\.com|innovid\.com|teads\.tv|2mdn\.net|popads\.net|popcash\.net|propellerads\.com|exoclick\.com|juicyads\.com|trafficjunky\.net|hilltopads\.net|adsterra\.com|clickadu\.com|tsyndicate\.com|realsrv\.com|taboola\.com|outbrain\.com)/i;
 
 const MIN_PROGRESSIVE = 400 * 1024;  // smaller video/audio files are previews, sprites or UI sounds
 const MIN_FETCHED = 2 * 1024 * 1024; // a file the page fetch()es rather than plays must be at least this big
@@ -149,11 +149,16 @@ export function parseHls(text, baseUrl) {
     if (line.startsWith("#EXT-X-STREAM-INF")) {
       const res = /RESOLUTION=(\d+)x(\d+)/i.exec(line);
       const bw = /BANDWIDTH=(\d+)/i.exec(line);
+      const codecs = /CODECS="([^"]+)"/i.exec(line);
+      const fps = /FRAME-RATE=([\d.]+)/i.exec(line);
       let j = i + 1;
       while (j < lines.length && (!lines[j].trim() || lines[j].startsWith("#"))) j++;
       if (j < lines.length) {
-        variants.push({ url: new URL(lines[j].trim(), baseUrl).href, height: res ? Number(res[2]) : null,
-                        bandwidth: bw ? Number(bw[1]) : null });
+        const entry = { url: new URL(lines[j].trim(), baseUrl).href, height: res ? Number(res[2]) : null,
+                        bandwidth: bw ? Number(bw[1]) : null };
+        if (codecs) entry.codecs = codecs[1];
+        if (fps) entry.fps = Math.round(Number(fps[1]));
+        variants.push(entry);
       }
     } else if (/^#EXT-X-(MEDIA|I-FRAME-STREAM-INF):/i.test(line)) {
       const uri = /URI="([^"]+)"/i.exec(line);  // separate audio track, subtitles or trick-play: part of this stream
@@ -184,6 +189,40 @@ export function dashHasDrm(text) {
 /** Is this DASH manifest a live stream (it never ends)? */
 export function dashIsLive(text) {
   return /<MPD[^>]*\stype=["']dynamic["']/i.test(text || "");
+}
+
+/** Parse ISO-8601 duration ("PT1H2M15.5S") into seconds, or null. */
+export function parseIsoDuration(s) {
+  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i.exec(String(s || "").trim());
+  if (!m) return null;
+  const total = (Number(m[1] || 0) * 86400) + (Number(m[2] || 0) * 3600) + (Number(m[3] || 0) * 60) + Number(m[4] || 0);
+  return total > 0 ? total : null;
+}
+
+/** Parse a DASH MPD manifest: max resolution, duration, variants, DRM, and live status. */
+export function parseDash(text, baseUrl = "") {
+  if (!text || !/<MPD[\s>]/i.test(text)) return null;
+  const drm = dashHasDrm(text);
+  const live = dashIsLive(text);
+  const durM = /mediaPresentationDuration=["']([^"']+)["']/i.exec(text);
+  const duration = durM ? parseIsoDuration(durM[1]) : null;
+  const variants = [];
+  const seen = new Set();
+  for (const m of text.matchAll(/<Representation\b([^>]*)>/gi)) {
+    const attrs = m[1];
+    const h = Number(/\bheight=["'](\d+)["']/i.exec(attrs)?.[1] || 0) || null;
+    const bw = Number(/\bbandwidth=["'](\d+)["']/i.exec(attrs)?.[1] || 0) || null;
+    const codecs = /\bcodecs=["']([^"']+)["']/i.exec(attrs)?.[1] || "";
+    const mime = /\bmimeType=["']([^"']+)["']/i.exec(attrs)?.[1] || "";
+    if (/^audio\//i.test(mime) && !h) continue;
+    if (!h && !bw) continue;
+    const key = `${h || 0}:${bw || 0}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    variants.push({ url: baseUrl || "", height: h, bandwidth: bw, ...(codecs ? { codecs } : {}) });
+  }
+  const heights = variants.map((v) => v.height).filter(Boolean);
+  return { maxHeight: heights.length ? Math.max(...heights) : null, duration, variants, drm, live };
 }
 
 // ---------------------------------------------------------------- auto-download
@@ -289,4 +328,11 @@ export function label(item) {
   }
   if (item.size && !item.manifest) parts.push(item.size >= 1 << 30 ? `${(item.size / (1 << 30)).toFixed(1)} GB` : `${(item.size / (1 << 20)).toFixed(item.size < 10 << 20 ? 1 : 0)} MB`);
   return parts.join(" · ");
+}
+
+/** A pick split for the offline queue: [what may be written to disk (chrome.storage.local), request headers].
+ *  Authorization / X-... tokens captured with a video stay in memory only (chrome.storage.session), never on disk. */
+export function pendingSplit(pick) {
+  const { headers, ...safe } = pick || {};
+  return [safe, headers && Object.keys(headers).length ? headers : null];
 }

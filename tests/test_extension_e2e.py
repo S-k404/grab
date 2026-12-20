@@ -1307,3 +1307,40 @@ def test_failed_downloads_are_tried_again_and_scheduled_checks_can_wait_till_you
     sw.js("grabCatcher.lineHandle({type: 'lineRemove', all: true})")
     for c in (b, sw):
         c.close()
+
+
+def test_crawl_blocks_false_tabs_popups_dialogs_and_preserves_real_title(site, browser, grab_server, tmp_path):
+    """A hostile page with an invisible full-screen clickjacking overlay, false popup tabs opened on click,
+    a blocking confirm() dialog, a fake 'Fast Download (VPN)' ad link, and a real Download button serving an
+    opaque filename ('720p.mp4'): the crawl must NEVER get stuck, must close every false tab automatically,
+    must click through to the real video, and must save it named after the real page title."""
+    from conftest import SITE_HITS
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    b, tab_id = _open_tab(dbg, sw, f"{site}/popup_trap.html")
+    SITE_HITS.clear()
+    tabs_before = sw.js("chrome.tabs.query({}).then(ts => ts.length)")
+
+    r = sw.js(f"grabCatcher.crawlStart({{tabId: {tab_id}, buttons: true, browser: true, real: true}})")
+    assert r["ok"], r
+    status = _crawl_done(sw, 120)
+    assert status["step"] == "Done", status
+    assert status["popupsBlocked"] >= 1, status
+    assert status["buttons"] >= 1, status
+    assert "/empty/ad.mp4" not in SITE_HITS                                  # fake VPN download trap was never clicked
+    assert "/sitedl-opaque/720p.mp4" in SITE_HITS, sorted(set(SITE_HITS))    # real download button was pressed
+
+    # No leftover false ad tabs remain open
+    _wait(lambda: sw.js("chrome.tabs.query({}).then(ts => ts.length)") <= tabs_before, 10, "false tabs to be closed")
+    assert sw.js(f"chrome.tabs.get({tab_id}).then(t => t.url)") == f"{site}/popup_trap.html"
+
+    # Proper video file downloaded AND saved with the real page title (NOT '720p.mp4')
+    folder = tmp_path / "downloads" / "Grab" / "127.0.0.1"
+    want = folder / "Real Documentary Episode 7.mp4"
+    _wait(lambda: want.is_file() and want.stat().st_size > 1000 and not list(folder.glob("*.crdownload")),
+          30, "video saved under its real title")
+    assert duration(want) > 1.5
+    assert not (folder / "720p.mp4").exists()
+    for c in (b, sw):
+        c.close()

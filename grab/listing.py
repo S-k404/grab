@@ -315,7 +315,10 @@ def _list_ytdlp(url: str, o: Options, limit: int) -> dict:
 
 def _list_page(url: str, o: Options, limit: int) -> dict:
     with login_for(o) as (cookie_file, _browser):
-        res = extract_media(url, mode=o.mode, cookie_file=cookie_file, referer=o.referer)
+        res = extract_media(
+            url, mode=o.mode, cookie_file=cookie_file, referer=o.referer,
+            proxy=o.proxy_url, force_browser=o.deep_extract, upgrade_images=o.upgrade_images,
+        )
     if res.drm and not res.items:
         raise RuntimeError(f"{res.drm} — Grab can't download DRM-protected streams.")
     if not res.items:
@@ -326,7 +329,15 @@ def _list_page(url: str, o: Options, limit: int) -> dict:
         kind = "post" if link == url else {"stream": "video"}.get(it.kind, it.kind)
         ext = (it.ext or core._ext(link)).lower()
         tail = urllib.parse.unquote(urllib.parse.urlsplit(link).path.rstrip("/").rsplit("/", 1)[-1])
-        e = _entry(link, kind, url, thumb=link if kind == "image" else "", title=it.title or tail, size=it.size, ext=ext)
+        e = _entry(
+            link, kind, url,
+            thumb=link if kind == "image" else "",
+            title=it.title or tail,
+            w=it.width or None,
+            h=it.height or None,
+            size=it.size,
+            ext=ext,
+        )
         e["n"] = n
         entries.append(e)
     return {"title": res.title or friendly_name(url), "entries": entries, "site": res.site, "loose": True}

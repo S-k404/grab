@@ -362,6 +362,15 @@ dialog#picker[open] { display: flex; flex-direction: column; }
           <select id="container"><option value="mp4">MP4</option><option value="mkv">MKV</option><option value="webm">WebM</option></select></label>
         <label class="field">Subtitles
           <select id="sub_langs"><option value="">None</option><option value="en">English</option><option value="all">All languages</option></select></label>
+        <label class="field">File naming
+          <select id="naming"><option value="default">Title [id]</option><option value="uploader">Uploader - Title [id]</option><option value="date">Date - Title [id]</option><option value="clean">Title only</option></select></label>
+        <label class="check" title="Open the page in a headless browser to catch streams and images directly, bypassing broken extractors"><input type="checkbox" id="deep_extract"> Deep browser extract</label>
+      </div>
+      <div class="grp">
+        <h5>Images</h5>
+        <label class="field">Image format
+          <select id="image_format" title="Convert modern WebP/AVIF/HEIC images into universally compatible PNG or JPG"><option value="original">Keep original</option><option value="png">Convert to PNG</option><option value="jpg">Convert to JPG</option><option value="webp">Convert to WebP</option></select></label>
+        <label class="check" title="Automatically fetch full-resolution originals behind CDN thumbnails (with fallback if unavailable)"><input type="checkbox" id="upgrade_images"> Full-size originals</label>
       </div>
       <div class="grp">
         <h5>Extras</h5>
@@ -382,6 +391,7 @@ dialog#picker[open] { display: flex; flex-direction: column; }
       <div class="grp">
         <h5>Connection</h5>
         <label class="field">Speed limit per download <input id="rate_limit" placeholder="none, or e.g. 5M"></label>
+        <label class="field">Proxy <input id="proxy_url" placeholder="none, or http://… / socks5://…" spellcheck="false"></label>
         <div class="two">
           <label class="field">Stream pieces at once <input id="fragments" type="number" min="1" max="64"></label>
           <label class="field">Connections per file <input id="aria2_conns" type="number" min="1" max="16"></label>
@@ -600,7 +610,8 @@ const PRESETS = [
   {id: "images", label: "Images", o: {mode: "images"}},
   {id: "file", label: "Direct file", o: {mode: "direct"}},
 ];
-const FIELDS = ["out_dir","cookies_browser","cookies_file","container","items","rate_limit","fragments","aria2_conns","referer",
+const FIELDS = ["out_dir","cookies_browser","cookies_file","container","items","rate_limit","proxy_url","fragments","aria2_conns","referer",
+                "image_format","upgrade_images","naming","deep_extract",
                 "archive","expand_playlists","aria2","aria2_streams","smart","folders","media","compat","sub_langs","sponsorblock","chapters","thumbnail","polite","auto_update","update_channel",
                 "speed_limit","limit_only_window","limit_start","limit_end","window_on","window_start","window_end","pause_outside","keep_awake","keep_history","pick_first"];
 const STATUS = {running: "Downloading", queued: "Queued", paused: "Paused", done: "Done", skipped: "Already had", error: "Failed", cancelled: "Cancelled"};
@@ -844,7 +855,8 @@ $("#clearAll").onclick = () => clearList(true);
 $("#openDir").onclick = () => api("/api/open", {path: $("#out_dir").value});
 $("#q").addEventListener("input", e => { query = e.target.value.toLowerCase(); render(); });
 $("#tabs").onclick = e => { const b = e.target.closest("[data-f]"); if (b) { filter = b.dataset.f; render(); } };
-const FIXNAMES = {gentle: "fewer connections", client: "another YouTube player", impersonate: "browser TLS",
+const FIXNAMES = {gentle: "fewer connections", client: "another YouTube player", impersonate: "browser TLS", safari: "Safari TLS",
+                  ipv4: "IPv4 only", ffmpeg_hls: "ffmpeg stream downloader",
                   aria2: "aria2c multi-connection", native: "built-in downloader", simple: "simpler format", "one-connection": "1 connection"};
 let learned = {};
 function renderLearned() {
@@ -878,13 +890,13 @@ const fmtDur = s => s == null ? "" : clock(s);
 function updateAnalyzeBtn() { $("#analyzeBtn").disabled = linksIn(ta.value).length !== 1; }
 ta.addEventListener("input", updateAnalyzeBtn);
 $("#analyzeBtn").onclick = () => analyzeLink();
-async function analyzeLink() {
+async function analyzeLink(deep = false) {
   const links = linksIn(ta.value);
   if (links.length !== 1) return toast("Analyze works on one link at a time");
   const url = links[0], panel = $("#analyzePanel");
   panel.hidden = false;
-  panel.innerHTML = `<div class="help">Looking at ${esc(url)}…</div>`;
-  const r = await api("/api/analyze", {url});
+  panel.innerHTML = `<div class="help">${deep ? "Deep-scanning in headless browser: " : "Looking at "}${esc(url)}…</div>`;
+  const r = await api("/api/analyze", {url, deep});
   const head = (sub) => `<div class="an-head">${r.thumbnail ? `<img src="${esc(r.thumbnail)}" referrerpolicy="no-referrer" alt="">` : `<div class="ph"></div>`}
     <div style="min-width:0"><div class="t">${esc(r.title || url)}</div><div class="meta">${esc(sub)}</div></div>
     <button class="ibtn" id="anClose" title="Close">${icon("x")}</button></div>`;
@@ -892,7 +904,9 @@ async function analyzeLink() {
     panel.innerHTML = `<div class="an-head"><div class="ph"></div><div><div class="t">Couldn't look at this link</div>
       <div class="meta" style="white-space:normal;color:var(--err)">${esc(r.error)}</div>${r.tip ? `<div class="tip">${esc(r.tip)}</div>` : ""}</div>
       <button class="ibtn" id="anClose">${icon("x")}</button></div>
-      ${r.needs_login ? loginFix($("#cookies_browser").value, "this site", 'data-anfix="1"') : ""}`;
+      ${r.needs_login ? loginFix($("#cookies_browser").value, "this site", 'data-anfix="1"') : ""}
+      ${!deep ? `<div class="an-row"><button class="btn sm" id="anDeep">Deep scan (browser)</button><span class="help">Opens the page in a headless browser to catch dynamic streams &amp; images.</span></div>` : ""}`;
+    if ($("#anDeep")) $("#anDeep").onclick = () => analyzeLink(true);
   } else if (r.kind === "file") {
     const what = [r.ext ? `${r.ext} ${r.file_kind === "image" ? "image" : "file"}` : "Direct file", r.size ? bytes(r.size) : "", r.site].filter(Boolean).join(" · ");
     panel.innerHTML = head(what) +
@@ -1368,6 +1382,7 @@ document.addEventListener("click", e => {
   if (act === "collapse") { collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); render(); return; }
   if (act === "copy") return copy(j.url, "Link copied");
   if (act === "copy_details") return copyDetails(id);
+  if (act === "retry_deep") return post("/api/retry_deep", {id});
   if (act === "top" || act === "bottom") return post("/api/move", {id, to: act});
   post("/api/" + act, {id});
 });
@@ -1439,7 +1454,7 @@ function rowHTML(j, kids) {
       <div class="jt"><span class="title ${j.has_title ? "" : "url"}" title="${esc(j.url)}">${esc(j.title)}</span>${j.opts_watch && watchNames[j.opts_watch] ? `<span class="wtag" title="Downloaded because you watch this">◉ ${esc(watchNames[j.opts_watch])}</span>` : ""}${j.strategy && !active(st) ? `<span class="fix" title="The first try failed; Grab switched to: ${esc(j.strategy)}">${icon("retry", 11)}auto-fixed: ${esc(j.strategy)}</span>` : ""}</div>
       <div class="meta">${esc(meta)}</div>${stageLine}
       ${showProg ? `<div class="prog"><div class="bar ${run && pct == null ? "indet" : ""}"><i style="width:${pct ?? 0}%"></i></div><span class="ptext">${esc(ptext)}</span></div>` : ""}
-      ${e ? `<div class="err"><span title="${esc(e.main)}">${esc(j.needs_login ? `Needs you logged in to ${j.site}` : e.main || "Failed")}</span><button class="more" data-act="details">${openDetails.has(j.id) ? "Hide details" : "Details"}</button><button class="more" data-act="copy_details" title="Copy everything needed to see why it failed (never your logins)">Copy details</button></div>${j.cookie_problem ? `<div class="tip">${esc(j.cookie_problem)}</div>` : e.tip && !j.needs_login ? `<div class="tip">${esc(e.tip)}</div>` : ""}` : ""}
+      ${e ? `<div class="err"><span title="${esc(e.main)}">${esc(j.needs_login ? `Needs you logged in to ${j.site}` : e.main || "Failed")}</span><button class="more" data-act="retry_deep" title="Retry using headless browser network &amp; DOM extraction">Browser extract</button><button class="more" data-act="details">${openDetails.has(j.id) ? "Hide details" : "Details"}</button><button class="more" data-act="copy_details" title="Copy everything needed to see why it failed (never your logins)">Copy details</button></div>${j.cookie_problem ? `<div class="tip">${esc(j.cookie_problem)}</div>` : e.tip && !j.needs_login ? `<div class="tip">${esc(e.tip)}</div>` : ""}` : ""}
       ${j.needs_login ? loginFix(j.cookies_browser, j.site, j.opts_watch ? `data-wfix="${esc(j.opts_watch)}"` : `data-fix="${j.id}"`) : ""}
       ${openDetails.has(j.id) ? `<div class="details">${esc([j.url, "", j.error, "", ...j.log].join("\n"))}</div>` : ""}
     </div>

@@ -36,7 +36,22 @@ _IMAGE_EXTS = {"jpg", "jpeg", "png", "gif", "webp", "avif", "heic"}
 _SKIP_IFRAME_HOSTS = (
     "googlesyndication.com", "doubleclick.net", "googletagmanager.com", "google-analytics.com",
     "recaptcha.net", "hcaptcha.com", "challenges.cloudflare.com", "connect.facebook.net",
+    "popads.net", "popcash.net", "propellerads.com", "exoclick.com", "juicyads.com",
+    "trafficjunky.net", "hilltopads.net", "adsterra.com", "clickadu.com", "tsyndicate.com",
+    "realsrv.com", "taboola.com", "outbrain.com", "amazon-adsystem.com", "adnxs.com",
 )
+
+_AD_HOSTS_RE = re.compile(
+    r"(^|\.)(doubleclick\.net|googlesyndication\.com|imasdk\.googleapis\.com|adnxs\.com|moatads\.com|"
+    r"spotxchange\.com|springserve\.com|innovid\.com|teads\.tv|2mdn\.net|taboola\.com|outbrain\.com|"
+    r"amazon-adsystem\.com|popads\.net|popcash\.net|propellerads\.com|exoclick\.com|juicyads\.com|"
+    r"trafficjunky\.net|hilltopads\.net|adsterra\.com|clickadu\.com|tsyndicate\.com|realsrv\.com)$",
+    re.IGNORECASE,
+)
+_AD_PATH_RE = re.compile(r"(/vast\b|/vmap\b|preroll|midroll|postroll|/ads/|storyboard|trickplay|\.bif(\?|$))", re.IGNORECASE)
+_PREVIEW_HINT_RE = re.compile(r"(?:^|[/._-])(preview|teaser|trailer|hover|sample|thumb|thumbnail|poster|promo|intro|bumper)(?:[/._-]|$|\d)", re.IGNORECASE)
+_ICON_IMG_RE = re.compile(r"(?:^|[/._-])(favicon|sprite|spacer|blank|pixel|1x1|transparent|tracking|beacon|emoji|twemoji|badge|loader|spinner)(?:[/._-]|$|\d)", re.IGNORECASE)
+_BAD_TITLE_RE = re.compile(r"^(?:just a moment\.{0,3}|attention required!?|please wait\.{0,3}|loading\.{0,3}|redirecting\.{0,3}|embed|player|video player|watch|untitled|home|index)$", re.IGNORECASE)
 
 _MEDIA_URL_RE = re.compile(
     r"""(https?:(?:\\/|/){2}[^"'<>\s\\]+?\.(?:m3u8|mpd|mp4|webm|mov|m4a|mp3)(?:\?[^"'<>\s\\]*)?|"""
@@ -57,6 +72,12 @@ _PLAYER_KEY_RE = re.compile(
 )
 _ATOB_RE = re.compile(r"""atob\(\s*["']([A-Za-z0-9+/=]{16,})["']\s*\)""")
 _TAG_ATTR_RE = re.compile(r"""([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""")
+_PACKER_RE = re.compile(
+    r"""eval\(\s*function\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\).*?return\s+p\s*\}\s*\(\s*"""
+    r"""(['"])((?:\\.|(?!\1).)*)\1\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(['"])((?:\\.|(?!\5).)*)\5\.split\(\s*['"]\|['"]\s*\)""",
+    re.DOTALL,
+)
+_HEX_ESC_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
 
 
 @dataclass
@@ -72,6 +93,8 @@ class ExtractedItem:
     headers: dict = field(default_factory=dict)
     archive_id: str = ""
     size: int = 0
+    width: int = 0
+    height: int = 0
 
 
 @dataclass
@@ -130,12 +153,55 @@ def strip_byte_range(url: str) -> str:
 
 
 _PAGE_ASSET_EXTS = {"js", "mjs", "css", "map", "woff", "woff2", "ttf", "otf", "eot", "svg", "ico"}
+_NOT_VIDEO_EXTS = _PAGE_ASSET_EXTS | _IMAGE_EXTS | {
+    "html", "htm", "xhtml", "php", "asp", "aspx", "jsp", "vtt", "srt", "ass", "txt", "pdf", "json", "xml",
+}
 
 
 def _is_page_asset(url: str) -> bool:
     """A page's own scripts, styles and fonts, and Meta's static bundle (/rsrc.php/: UI sounds and animations).
     Never the media itself, however a player config names them."""
     return _ext_of(url) in _PAGE_ASSET_EXTS or "/rsrc.php/" in urllib.parse.urlsplit(url).path
+
+
+def _is_ad_url(url: str) -> bool:
+    """True for known ad networks, VAST/VMAP tags, prerolls, and video scrubbing storyboards."""
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return bool(_AD_HOSTS_RE.search(host) or _AD_PATH_RE.search(url))
+
+
+def _is_video_candidate(url: str) -> bool:
+    """Reject images, webpages, scripts, subtitles, and ads accidentally matched by generic player keys."""
+    if _is_page_asset(url) or _is_ad_url(url):
+        return False
+    ext = _ext_of(url)
+    if ext in _NOT_VIDEO_EXTS:
+        return False
+    return True
+
+
+def sniff_image_ext(head: bytes) -> str:
+    """The extension an image file's first bytes give it ("" when they don't look like a raster image)."""
+    if head[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in (b"avif", b"avis"):
+            return "avif"
+        if brand in (b"heic", b"heix", b"hevx", b"mif1", b"msf1"):
+            return "heic"
+    if head[:2] == b"BM":
+        return "bmp"
+    if head[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tif"
+    return ""
 
 
 def sniff_media_ext(head: bytes) -> str:
@@ -166,9 +232,24 @@ def sniff_media_ext(head: bytes) -> str:
 
 def missing_media_ext(name: str, head: bytes) -> str:
     """The extension to add to a finished download whose name has none ("Episode 3", "abc123"): what it turned out to be."""
-    if Path(name).suffix.lower().lstrip(".") in (_VIDEO_EXTS | _AUDIO_EXTS):
+    if Path(name).suffix.lower().lstrip(".") in (_VIDEO_EXTS | _AUDIO_EXTS | _IMAGE_EXTS):
         return ""
-    return sniff_media_ext(head)
+    return sniff_media_ext(head) or sniff_image_ext(head)
+
+
+def correct_media_ext(name: str, head: bytes) -> str | None:
+    """Return a corrected filename when a downloaded image/media file has no extension or a mismatched image extension
+    (e.g. a CDN returned WebP or AVIF bytes for a '.jpg' link). Returns None when the name already matches."""
+    cur_ext = Path(name).suffix.lower().lstrip(".")
+    if not cur_ext or cur_ext not in (_VIDEO_EXTS | _AUDIO_EXTS | _IMAGE_EXTS):
+        guessed = sniff_media_ext(head) or sniff_image_ext(head)
+        return f"{name}.{guessed}" if guessed else None
+    if cur_ext in _IMAGE_EXTS:
+        real = sniff_image_ext(head)
+        norm_cur = {"jpeg": "jpg", "tiff": "tif", "heif": "heic"}.get(cur_ext, cur_ext)
+        if real and real != norm_cur:
+            return str(Path(name).with_suffix(f".{real}"))
+    return None
 
 
 def not_media_reason(name: str, head: bytes, size: int) -> str:
@@ -179,7 +260,7 @@ def not_media_reason(name: str, head: bytes, size: int) -> str:
         return ""
     if size == 0:
         return "The server sent an empty file (the link may have expired, or the site only gives it to the browser)"
-    if sniff_media_ext(head) or head[:4] in (b"\x89PNG", b"GIF8", b"RIFF") or head[:3] == b"\xff\xd8\xff":
+    if sniff_media_ext(head) or sniff_image_ext(head) or head[:4] == b"RIFF":
         return ""
     text = head.lstrip()[:200]
     if not text:
@@ -191,6 +272,166 @@ def not_media_reason(name: str, head: bytes, size: int) -> str:
                 "a playlist, not the file" if text.startswith(b"#EXTM3U") else "a text message")
         return f"The server sent {what} instead of the file (the link may have expired, or it needs your login)"
     return ""
+
+
+def upgrade_image_url(url: str, _depth: int = 0) -> str | None:
+    """Upgrade resized/proxy/thumbnail CDN image URLs to full-resolution originals.
+    Returns the upgraded URL or None when unchanged. Callers should keep the original URL as fallback."""
+    if _depth > 2 or not url or not url.startswith(("http://", "https://")):
+        return None
+    p = urllib.parse.urlsplit(url)
+    host = (p.hostname or "").lower()
+    path = p.path or ""
+    q = urllib.parse.parse_qs(p.query, keep_blank_values=True)
+
+    # 1. Next.js /_next/image?url=...&w=384&q=75 -> unwrap target image
+    if path.startswith("/_next/image") and q.get("url"):
+        inner = urllib.parse.unquote(q["url"][0])
+        target = urllib.parse.urljoin(f"{p.scheme}://{p.netloc}", inner)
+        if target.startswith(("http://", "https://")) and target != url:
+            return upgrade_image_url(target, _depth + 1) or target
+
+    # 2. Cloudflare Image Resizing /cdn-cgi/image/<opts>/<target>
+    m_cf = re.match(r"^/cdn-cgi/image/[^/]+/(.+)$", path)
+    if m_cf:
+        rest = m_cf.group(1)
+        if rest.startswith(("http://", "https://")):
+            target = rest + (f"?{p.query}" if p.query else "")
+        else:
+            target = urllib.parse.urljoin(f"{p.scheme}://{p.netloc}/", rest.lstrip("/")) + (f"?{p.query}" if p.query else "")
+        if target != url:
+            return upgrade_image_url(target, _depth + 1) or target
+
+    # 3. Substack image fetch proxy
+    if host.endswith("substackcdn.com") and "/image/fetch/" in path:
+        m_sub = re.search(r"/(https?(?:%3A|:)(?:%2F|/){2}.+)$", path, re.IGNORECASE)
+        if m_sub:
+            target = urllib.parse.unquote(m_sub.group(1))
+            if target.startswith(("http://", "https://")) and target != url:
+                return target
+
+    # 4. Wikimedia / Wikipedia thumbnails -> full original (for non-SVG images)
+    if host == "upload.wikimedia.org" and "/thumb/" in path:
+        m_wk = re.match(r"^(/wikipedia/[^/]+)/thumb/(.+)/[^/]+$", path)
+        if m_wk and not m_wk.group(2).lower().endswith(".svg"):
+            return urllib.parse.urlunsplit(p._replace(path=f"{m_wk.group(1)}/{m_wk.group(2)}", query=""))
+
+    # 5. Fandom / Wikia scale-to-width-down / window-crop -> full /revision/latest
+    if host.endswith((".wikia.nocookie.net", ".fandom.com")) and "/revision/latest/" in path:
+        base_path = path.split("/revision/latest/", 1)[0] + "/revision/latest"
+        return urllib.parse.urlunsplit(p._replace(path=base_path, query=""))
+
+    # 6. Pinterest thumbnails -> originals
+    if host == "i.pinimg.com":
+        m_pin = re.match(r"^/(?:75x75_RS|170x|236x|474x|564x|600x315|736x|1200x)/(.+)$", path)
+        if m_pin:
+            return urllib.parse.urlunsplit(p._replace(path="/originals/" + m_pin.group(1), query=""))
+
+    # 7. Imgur 1-letter size suffix thumbnails (s/b/t/m/l/h) -> full original
+    if host == "i.imgur.com":
+        m_im = re.match(r"^/([A-Za-z0-9]{7}|[A-Za-z0-9]{5})[sbtmlh]\.(jpe?g|png|webp|gif)$", path, re.IGNORECASE)
+        if m_im:
+            return urllib.parse.urlunsplit(p._replace(path=f"/{m_im.group(1)}.{m_im.group(2)}", query=""))
+
+    # 8. WordPress Jetpack Photon (i0..i3.wp.com) & /wp-content/uploads/...-WxH.ext
+    if re.match(r"^i[0-3]\.wp\.com$", host) and path.count("/") >= 2:
+        inner = "https://" + path.lstrip("/")
+        cleaned_q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+                     if k.lower() not in ("w", "h", "resize", "fit", "crop", "quality", "ssl", "strip")]
+        target = inner + (f"?{urllib.parse.urlencode(cleaned_q)}" if cleaned_q else "")
+        return upgrade_image_url(target, _depth + 1) or target
+    if "/wp-content/uploads/" in path:
+        new_path = re.sub(r"-\d{2,4}x\d{2,4}(\.(?:jpe?g|png|webp|gif|avif))$", r"\1", path, flags=re.IGNORECASE)
+        if new_path != path:
+            return urllib.parse.urlunsplit(p._replace(path=new_path))
+
+    # 9. Shopify CDN resize suffix & ?width=
+    if host == "cdn.shopify.com" or "/cdn/shop/files/" in path or "/cdn/shop/products/" in path:
+        new_path = re.sub(
+            r"_(?:pico|icon|thumb|small|compact|medium|large|grande|\d{2,4}x\d{0,4}(?:_crop_\w+)?)(\.(?:jpe?g|png|webp|gif|avif))$",
+            r"\1", path, flags=re.IGNORECASE,
+        )
+        cleaned_q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+                     if k.lower() not in ("width", "height")]
+        new_q = urllib.parse.urlencode(cleaned_q)
+        if new_path != path or new_q != p.query:
+            return urllib.parse.urlunsplit(p._replace(path=new_path, query=new_q))
+
+    # 10. Google / Blogger / YouTube avatars & photos -> =s0 / /s0/
+    if re.search(r"(^|\.)(googleusercontent\.com|bp\.blogspot\.com|ggpht\.com)$", host):
+        new_path = re.sub(r"=[whs]\d+[^/?#]*$", "=s0", path)
+        if new_path == path:
+            new_path = re.sub(r"/[whs]\d+(?:-[a-z0-9-]+)*/([^/]+)$", r"/s0/\1", path, flags=re.IGNORECASE)
+        if new_path != path:
+            return urllib.parse.urlunsplit(p._replace(path=new_path))
+
+    # 11. Medium / Miro -> remove resize:fit
+    if host == "miro.medium.com":
+        new_path = re.sub(r"^/v2/resize:fit:\d+(?:/format:webp)?/", "/v2/", path)
+        if new_path == path:
+            new_path = re.sub(r"^/max/\d+/", "/max/4096/", path)
+        if new_path != path:
+            return urllib.parse.urlunsplit(p._replace(path=new_path))
+
+    # 12. Tumblr -> highest resolution
+    if host.endswith("media.tumblr.com"):
+        new_path = re.sub(r"/s\d{2,4}x\d{2,4}/", "/s2048x3072/", path)
+        if new_path == path:
+            new_path = re.sub(r"_(?:250|400|500|540|640)(\.(?:jpe?g|png|gif|webp))$", r"_1280\1", path, flags=re.IGNORECASE)
+        if new_path != path:
+            return urllib.parse.urlunsplit(p._replace(path=new_path))
+
+    # 13. Discord media proxy -> cdn.discordapp.com (keep signature query params)
+    if host == "media.discordapp.net" and path.startswith("/attachments/"):
+        cleaned_q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+                     if k.lower() not in ("width", "height", "format", "quality")]
+        return urllib.parse.urlunsplit(p._replace(netloc="cdn.discordapp.com", query=urllib.parse.urlencode(cleaned_q)))
+
+    # 14. Twitter / X pbs.twimg.com -> name=orig
+    if host == "pbs.twimg.com" and path.startswith("/media/"):
+        new_path = re.sub(r":(orig|large|medium|small|thumb)$", "", path, flags=re.IGNORECASE)
+        if new_path != path or q.get("name") != ["orig"]:
+            q["name"] = ["orig"]
+            return urllib.parse.urlunsplit(p._replace(path=new_path, query=urllib.parse.urlencode({k: v[0] for k, v in q.items()})))
+
+    # 15. Reddit preview.redd.it -> i.redd.it
+    if host == "preview.redd.it" and re.search(r"\.(jpe?g|png|gif|webp)$", path, re.IGNORECASE):
+        name = path.rsplit("/", 1)[-1].split("-v0-")[-1]
+        return f"https://i.redd.it/{name}"
+
+    return None
+
+
+def unpack_packer_js(script: str) -> list[str]:
+    """Safely unpack Dean Edwards eval(function(p,a,c,k,e,d)...) packed JavaScript in pure Python (no eval)."""
+    if "function(p,a,c,k,e," not in script:
+        return []
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+    def encode_base(n: int, base: int) -> str:
+        if n == 0:
+            return "0"
+        out = []
+        while n:
+            n, r = divmod(n, base)
+            out.append(alphabet[r] if r < len(alphabet) else "")
+        return "".join(reversed(out))
+
+    results: list[str] = []
+    for m in _PACKER_RE.finditer(script):
+        payload = m.group(2).replace(r"\'", "'").replace(r'\"', '"').replace(r"\\", "\\")
+        try:
+            radix = int(m.group(3))
+            count = int(m.group(4))
+        except ValueError:
+            continue
+        if not (2 <= radix <= 62) or count <= 0 or count > 20000:
+            continue
+        symtab = m.group(6).split("|")
+        lookup = {encode_base(i, radix): symtab[i] for i in range(min(count, len(symtab))) if symtab[i]}
+        unpacked = re.sub(r"\b\w+\b", lambda tok: lookup.get(tok.group(0), tok.group(0)), payload)
+        results.append(unpacked)
+    return results
 
 
 def _filename_from_cd(cd: str) -> str:
@@ -323,6 +564,7 @@ def fetch_page_curl(
     cookie_file: str | Path | None = None,
     referer: str = "",
     timeout: float = 15.0,
+    proxy: str = "",
 ) -> tuple[str, int, dict, str, bool, str]:
     """Fetch *url* with Chrome TLS impersonation, bailing early on non-HTML binary streams."""
     sess = cf_requests.Session(impersonate="chrome")
@@ -335,8 +577,9 @@ def fetch_page_curl(
     hdrs = dict(_CHROME_HEADERS)
     if referer:
         hdrs["Referer"] = referer
+    proxies = {"http": proxy, "https": proxy} if proxy else None
     try:
-        resp = sess.get(url, headers=hdrs, timeout=timeout, stream=True, allow_redirects=True)
+        resp = sess.get(url, headers=hdrs, timeout=timeout, stream=True, allow_redirects=True, proxies=proxies)
     except Exception as e:  # noqa: BLE001
         return url, 0, {}, "", False, ""
 
@@ -589,6 +832,324 @@ def parse_threads_payloads(payloads: list, page_url: str, target_code: str = "")
     return res
 
 
+def _parse_srcset(srcset: str) -> tuple[str, int]:
+    """Return (best_url, width_px) from an HTML srcset attribute (handles commas inside CDN URLs and tight commas)."""
+    if not srcset:
+        return "", 0
+    best_u, best_score, best_w = "", 0.0, 0
+    # Match "<url> [<width>w|<density>x]" while preserving commas inside CDN URLs (e.g. /cdn-cgi/image/w=400,q=80/...)
+    tokens = re.findall(
+        r"""((?:[^\s,]|,(?!\s*(?:https?:|//|/)))+)(?:\s+(\d+(?:\.\d+)?)(w|x))?(?:\s*,\s*|$)""",
+        srcset.strip(),
+        re.IGNORECASE,
+    )
+    for raw_u, num_s, unit in tokens:
+        u = raw_u.rstrip(",")
+        if not u or u.startswith("data:"):
+            continue
+        if num_s and unit == "w":
+            w = int(float(num_s))
+            score = float(w)
+        elif num_s and unit == "x":
+            w = 0
+            score = float(num_s) * 1000.0
+        else:
+            w = 0
+            score = 1.0
+        if score > best_score or not best_u:
+            best_u, best_score, best_w = u, score, w
+    return best_u, best_w
+
+
+def _is_good_title(t: str) -> bool:
+    t = (t or "").strip()
+    return bool(t) and len(t) >= 2 and not _BAD_TITLE_RE.match(t)
+
+
+def _best_page_title(html: str, meta: dict[str, list[str]], title_hint: str = "") -> str:
+    """Pick the clearest human title from og:title, twitter:title, <title>, or <h1>, skipping placeholder titles."""
+    title_m = re.search(r"""<title[^>]*>(.*?)</title>""", html, re.IGNORECASE | re.DOTALL)
+    doc_title = html_lib.unescape(re.sub(r"\s+", " ", title_m.group(1)).strip()) if title_m else ""
+    h1_m = re.search(r"""<h1\b[^>]*>(.*?)</h1>""", html, re.IGNORECASE | re.DOTALL)
+    h1_title = html_lib.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", h1_m.group(1))).strip()) if h1_m else ""
+
+    cands = [
+        *(meta.get("og:title") or []),
+        *(meta.get("twitter:title") or []),
+        doc_title,
+        h1_title,
+        title_hint,
+    ]
+    for c in cands:
+        clean = re.sub(r"\s+", " ", str(c or "")).strip()
+        if _is_good_title(clean):
+            return clean[:200]
+    return (doc_title or h1_title or title_hint or "").strip()[:200]
+
+
+def _video_variant_stem(url: str) -> str:
+    """Normalize a video URL by removing quality/resolution tokens (1080p, 720p, hd, sd, etc.) so sibling
+    resolutions of the same video share a stem while distinct episodes (ep1, ep2) stay distinct."""
+    p = urllib.parse.urlsplit(url)
+    path = re.sub(
+        r"(?:[_./-])?(?:4320|2160|1440|1080|720|540|480|360|240|144)p?(?=[_./-]|$)|"
+        r"(?:[_./-])(?:uhd|fhd|fullhd|hd|sd|hq|lq|high|med|medium|low|mobile|orig|original)(?=[_./-]|$)",
+        "",
+        p.path,
+        flags=re.IGNORECASE,
+    )
+    path = re.sub(r"\.[a-z0-9]{2,5}$", "", path, flags=re.IGNORECASE)
+    return f"{(p.hostname or '').lower()}{path.lower()}"
+
+
+def _video_rank(item: ExtractedItem) -> tuple[int, int, int, int, int]:
+    """Rank video/stream candidates: real > preview, stream > progressive, higher res > lower res, bigger > smaller."""
+    u = item.url
+    not_preview = int(not _PREVIEW_HINT_RE.search(urllib.parse.urlsplit(u).path))
+    is_stream = int(item.kind == "stream")
+    is_master = int(is_stream and bool(re.search(r"(master|playlist|manifest)", u, re.IGNORECASE)))
+    m = re.search(r"(?:^|[^\d])(4320|2160|1440|1080|720|540|480|360|240)p?(?:[^\d]|$)", u, re.IGNORECASE)
+    res_hint = int(m.group(1)) if m else (
+        2160 if re.search(r"[_./-](4k|uhd)(?:[_./-]|$)", u, re.I) else
+        1080 if re.search(r"[_./-](fhd|fullhd|high|hd)(?:[_./-]|$)", u, re.I) else 0
+    )
+    size = item.size or 0
+    return (not_preview, is_stream, is_master, res_hint, size)
+
+
+def _rank_and_collapse_videos(items: list[ExtractedItem]) -> list[ExtractedItem]:
+    """Filter ad/storyboard videos, drop preview clips when real videos exist, and collapse quality variants
+    of the same video (e.g. 360p/720p/1080p) into the best item with runner-up as fallback_url."""
+    vids = [it for it in items if it.kind in ("stream", "video") and not _is_ad_url(it.url)]
+    others = [it for it in items if it.kind not in ("stream", "video")]
+    if len(vids) <= 1:
+        return vids + others
+
+    # If we have any non-preview video/stream, drop obvious preview/teaser clips
+    real_vids = [it for it in vids if not _PREVIEW_HINT_RE.search(urllib.parse.urlsplit(it.url).path)]
+    if real_vids:
+        vids = real_vids
+
+    # Collapse sibling quality variants sharing the same normalized stem
+    by_stem: dict[str, list[ExtractedItem]] = {}
+    order: list[str] = []
+    for it in vids:
+        stem = _video_variant_stem(it.url)
+        if stem not in by_stem:
+            by_stem[stem] = []
+            order.append(stem)
+        by_stem[stem].append(it)
+
+    collapsed: list[ExtractedItem] = []
+    for stem in order:
+        group = sorted(by_stem[stem], key=_video_rank, reverse=True)
+        best = group[0]
+        if not best.fallback_url and len(group) > 1:
+            fb = next((g.url for g in group[1:] if g.kind != "stream"), group[1].url)
+            if fb != best.url:
+                best.fallback_url = fb
+        collapsed.append(best)
+
+    collapsed.sort(key=_video_rank, reverse=True)
+    return collapsed + others
+
+
+def _is_likely_icon_or_tracker(url: str, attrs: dict[str, str]) -> bool:
+    """Reject tiny icons, favicons, avatars, 1x1 tracking pixels, and SVGs when harvesting page images."""
+    ext = _ext_of(url)
+    if ext in ("svg", "ico") or _is_ad_url(url) or _is_page_asset(url):
+        return True
+    if _ICON_IMG_RE.search(urllib.parse.urlsplit(url).path):
+        return True
+    try:
+        w = int(re.sub(r"[^\d]", "", attrs.get("width") or "") or 0)
+        h = int(re.sub(r"[^\d]", "", attrs.get("height") or "") or 0)
+        if (w and w < 100) and (h and h < 100):
+            return True
+        if (w and w <= 48) or (h and h <= 48):
+            return True
+    except ValueError:
+        pass
+    cls = (attrs.get("class") or "") + " " + (attrs.get("id") or "")
+    if re.search(r"\b(avatar|favicon|emoji|smiley|icon-sm|logo-icon)\b", cls, re.IGNORECASE):
+        return True
+    return False
+
+
+def _extract_images_from_html(
+    html: str,
+    base_url: str,
+    title: str = "",
+    meta: dict[str, list[str]] | None = None,
+    upgrade: bool = True,
+) -> list[ExtractedItem]:
+    """Harvest full-resolution images from <picture>, <img>, lightbox <a>, JSON-LD, CSS backgrounds, and OG tags."""
+    items: list[ExtractedItem] = []
+    seen: set[str] = set()
+
+    def add_img(raw_url: str, img_title: str = "", w: int = 0, h: int = 0, attrs: dict[str, str] | None = None):
+        orig = _clean_escaped_url(raw_url, base_url)
+        if not orig or _is_likely_icon_or_tracker(orig, attrs or {}):
+            return
+        upgraded = upgrade_image_url(orig) if upgrade else None
+        final = upgraded or orig
+        fb = orig if (upgraded and upgraded != orig) else ""
+        if final in seen or orig in seen:
+            return
+        seen.add(final)
+        seen.add(orig)
+        items.append(ExtractedItem(
+            url=final,
+            kind="image",
+            title=(img_title or title).strip()[:200],
+            ext=_ext_of(final) or _ext_of(orig),
+            fallback_url=fb,
+            width=w,
+            height=h,
+        ))
+
+    def _dims(attrs: dict[str, str]) -> tuple[int, int]:
+        try:
+            w = int(re.sub(r"[^\d]", "", attrs.get("width") or attrs.get("data-width") or "") or 0)
+            h = int(re.sub(r"[^\d]", "", attrs.get("height") or attrs.get("data-height") or "") or 0)
+            return w, h
+        except ValueError:
+            return 0, 0
+
+    _FULL_IMG_ATTRS = (
+        "data-orig-file", "data-large-file", "data-full-src", "data-full", "data-full-url",
+        "data-hi-res-src", "data-highres", "data-zoom-image", "data-zoom", "data-src-large",
+        "data-original", "data-actualsrc", "data-lazy-src", "data-src", "data-lazy", "src",
+    )
+
+    def _best_img_tag(attrs: dict[str, str]) -> tuple[str, int, int]:
+        w, h = _dims(attrs)
+        # Full-res data attrs beat src/srcset thumbnails
+        for k in ("data-orig-file", "data-large-file", "data-full-src", "data-full", "data-full-url",
+                  "data-hi-res-src", "data-highres", "data-zoom-image", "data-zoom", "data-src-large"):
+            if attrs.get(k):
+                return attrs[k], w, h
+        for sk in ("srcset", "data-srcset", "data-lazy-srcset"):
+            if attrs.get(sk):
+                u, sw = _parse_srcset(attrs[sk])
+                if u:
+                    return u, max(w, sw), h
+        for k in _FULL_IMG_ATTRS:
+            val = attrs.get(k) or ""
+            if val and not val.startswith("data:"):
+                return val, w, h
+        return "", w, h
+
+    # 1. Lightbox & full-size linked thumbnails: <a href="...jpg" ...><img ...></a>
+    consumed_spans: list[tuple[int, int]] = []
+    for am in re.finditer(r"""<a\b([^>]+)>(.*?)</a>""", html, re.IGNORECASE | re.DOTALL):
+        a_attrs = _parse_attrs(am.group(1))
+        cand_href = (
+            a_attrs.get("data-pswp-src") or a_attrs.get("data-lg-src") or a_attrs.get("data-src")
+            or a_attrs.get("data-href") or a_attrs.get("href") or ""
+        )
+        u = _clean_escaped_url(cand_href, base_url)
+        if not u:
+            continue
+        is_pic_link = (
+            (_ext_of(u) in _IMAGE_EXTS and not re.search(r"/wiki/[^/?#]+:", u))
+            or any(k in a_attrs for k in ("data-fancybox", "data-lightbox", "data-pswp-src", "data-lg-src"))
+            or ("format=" in urllib.parse.urlsplit(u).query.lower() and any(f in u.lower() for f in ("jpg", "jpeg", "png", "webp", "avif")))
+        )
+        if is_pic_link and ("<img" in am.group(2).lower() or _ext_of(u) in _IMAGE_EXTS):
+            img_m = re.search(r"""<img\b([^>]+)>""", am.group(2), re.IGNORECASE)
+            img_attrs = _parse_attrs(img_m.group(1)) if img_m else {}
+            lbl = img_attrs.get("alt") or img_attrs.get("title") or a_attrs.get("title") or a_attrs.get("data-caption") or ""
+            w, h = _dims(a_attrs)
+            if not (w and h) and a_attrs.get("data-pswp-width"):
+                w, h = int(a_attrs.get("data-pswp-width") or 0), int(a_attrs.get("data-pswp-height") or 0)
+            add_img(u, lbl, w, h, img_attrs)
+            consumed_spans.append(am.span())
+
+    def _in_consumed(pos: int) -> bool:
+        return any(lo <= pos < hi for lo, hi in consumed_spans)
+
+    # 2. <picture> blocks (collapse <source srcset> + fallback <img> into the single best image)
+    for pm in re.finditer(r"""<picture\b[^>]*>(.*?)</picture>""", html, re.IGNORECASE | re.DOTALL):
+        if _in_consumed(pm.start()):
+            continue
+        inner = pm.group(1)
+        best_u, best_w, best_h, best_alt, best_attrs = "", 0, 0, "", {}
+        for sm in re.finditer(r"""<source\b([^>]+)>""", inner, re.IGNORECASE):
+            s_attrs = _parse_attrs(sm.group(1))
+            u, sw = _parse_srcset(s_attrs.get("srcset") or s_attrs.get("data-srcset") or "")
+            if u and (sw > best_w or not best_u):
+                best_u, best_w = u, sw
+        im = re.search(r"""<img\b([^>]+)>""", inner, re.IGNORECASE)
+        if im:
+            i_attrs = _parse_attrs(im.group(1))
+            iu, iw, ih = _best_img_tag(i_attrs)
+            best_alt = i_attrs.get("alt") or i_attrs.get("title") or ""
+            best_attrs = i_attrs
+            if iu and (iw > best_w or not best_u):
+                best_u, best_w, best_h = iu, iw, ih
+            else:
+                best_h = ih
+        if best_u:
+            add_img(best_u, best_alt, best_w, best_h, best_attrs)
+            consumed_spans.append(pm.span())
+
+    # 3. Standalone <img> tags
+    for im in re.finditer(r"""<img\b([^>]+)>""", html, re.IGNORECASE):
+        if _in_consumed(im.start()):
+            continue
+        attrs = _parse_attrs(im.group(1))
+        u, w, h = _best_img_tag(attrs)
+        if u:
+            add_img(u, attrs.get("alt") or attrs.get("title") or "", w, h, attrs)
+
+    # 4. Inline CSS background-image: url(...)
+    for bm in re.finditer(r"""background(?:-image)?\s*:[^;"']*url\(\s*['"]?([^"')]+)['"]?\s*\)""", html, re.IGNORECASE):
+        raw_bg = bm.group(1).strip()
+        if _ext_of(raw_bg) in _IMAGE_EXTS:
+            add_img(raw_bg)
+
+    # 5. JSON-LD ImageObject / Article.image / Product.image
+    for m in re.finditer(r"""<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>""", html, re.I | re.S):
+        try:
+            ld = json.loads(m.group(1))
+        except Exception:  # noqa: BLE001
+            continue
+        stack = [ld]
+        while stack:
+            node = stack.pop(0)
+            if isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, dict):
+                t = str(node.get("@type") or "").lower()
+                if "image" in t:
+                    iu = node.get("contentUrl") or node.get("url")
+                    if isinstance(iu, str):
+                        add_img(iu, str(node.get("name") or node.get("caption") or ""))
+                img_field = node.get("image")
+                if isinstance(img_field, str):
+                    add_img(img_field, str(node.get("name") or node.get("headline") or ""))
+                elif isinstance(img_field, dict) and isinstance(img_field.get("url") or img_field.get("contentUrl"), str):
+                    add_img(str(img_field.get("contentUrl") or img_field.get("url")), str(node.get("name") or ""))
+                elif isinstance(img_field, list):
+                    for elem in img_field:
+                        if isinstance(elem, str):
+                            add_img(elem, str(node.get("name") or ""))
+                        elif isinstance(elem, dict) and isinstance(elem.get("url") or elem.get("contentUrl"), str):
+                            add_img(str(elem.get("contentUrl") or elem.get("url")), str(elem.get("name") or ""))
+                for v in node.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+
+    # 6. OpenGraph / Twitter image fallback
+    if meta:
+        for k in ("og:image:secure_url", "og:image:url", "og:image", "twitter:image", "twitter:image:src"):
+            for val in meta.get(k, []):
+                add_img(val)
+
+    return items
+
+
 def _res_score(attrs: dict[str, str], url: str) -> tuple[int, int, int]:
     """Score a <video>/<audio> candidate so adaptive streams and higher-resolution MP4 sources win."""
     stype = (attrs.get("type") or "").lower()
@@ -607,8 +1168,15 @@ def _res_score(attrs: dict[str, str], url: str) -> tuple[int, int, int]:
     return (is_stream, res_hint, is_mp4)
 
 
-def extract_from_html(url: str, html: str, title_hint: str = "") -> tuple[ExtractionResult, list[str], bool]:
-    """Parse HTML for streams, video/audio, JSON-LD, OpenGraph, iframes, script URLs, and downloadable files.
+def extract_from_html(
+    url: str,
+    html: str,
+    title_hint: str = "",
+    *,
+    want_images: bool = False,
+    upgrade_images: bool = True,
+) -> tuple[ExtractionResult, list[str], bool]:
+    """Parse HTML for streams, video/audio, JSON-LD, OpenGraph, packed JS, iframes, images, and downloadable files.
 
     Returns ``(result, iframe_urls, has_dynamic_scripts)``.
     """
@@ -619,9 +1187,6 @@ def extract_from_html(url: str, html: str, title_hint: str = "") -> tuple[Extrac
         if href:
             base_url = urllib.parse.urljoin(url, href)
 
-    title_m = re.search(r"""<title[^>]*>(.*?)</title>""", html, re.IGNORECASE | re.DOTALL)
-    doc_title = html_lib.unescape(re.sub(r"\s+", " ", title_m.group(1)).strip()) if title_m else title_hint
-
     meta: dict[str, list[str]] = {}
     for m in re.finditer(r"""<(?:meta|link)\b([^>]+)>""", html, re.IGNORECASE):
         attrs = _parse_attrs(m.group(1))
@@ -630,18 +1195,31 @@ def extract_from_html(url: str, html: str, title_hint: str = "") -> tuple[Extrac
         if key and val:
             meta.setdefault(key, []).append(val)
 
-    res = ExtractionResult(url=url, title=meta.get("og:title", [doc_title])[0] or doc_title)
+    res = ExtractionResult(url=url, title=_best_page_title(html, meta, title_hint))
     seen: set[str] = set()
+    iframes: list[str] = []
+
+    def add_iframe(raw_src: str):
+        u = _clean_escaped_url(raw_src, base_url)
+        if not u or _is_ad_url(u):
+            return
+        host = _host_of(u)
+        if host and not any(host.endswith(s) for s in _SKIP_IFRAME_HOSTS) and u not in iframes:
+            iframes.append(u)
 
     def add_item(raw_url: str, kind: str, title: str = "", fallback_url: str = ""):
         u = _clean_escaped_url(raw_url, base_url)
-        if not u or u in seen or (kind != "file" and _is_page_asset(u)):
+        if not u or u in seen:
+            return
+        if kind in ("stream", "video", "audio") and not _is_video_candidate(u):
+            return
+        if kind != "file" and _is_page_asset(u):
             return
         seen.add(u)
         fb = _clean_escaped_url(fallback_url, base_url) if fallback_url else ""
         res.items.append(ExtractedItem(url=u, kind=kind, title=title or res.title, ext=_ext_of(u), fallback_url=fb))
 
-    # 1. JSON-LD VideoObject / AudioObject / MediaObject
+    # 1. JSON-LD VideoObject / AudioObject / MediaObject (and embedUrl iframes)
     for m in re.finditer(r"""<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>""", html, re.I | re.S):
         try:
             ld = json.loads(m.group(1))
@@ -655,11 +1233,17 @@ def extract_from_html(url: str, html: str, title_hint: str = "") -> tuple[Extrac
             elif isinstance(node, dict):
                 t = str(node.get("@type") or "").lower()
                 c_url = node.get("contentUrl") or ""
-                if c_url:
+                if c_url and isinstance(c_url, str):
                     kind = "audio" if "audio" in t else ("image" if "image" in t else "video")
-                    if _ext_of(str(c_url)) in _STREAM_EXTS:
+                    if _ext_of(c_url) in _STREAM_EXTS:
                         kind = "stream"
-                    add_item(str(c_url), kind, str(node.get("name") or ""))
+                    if kind != "image" or want_images:
+                        add_item(c_url, kind, str(node.get("name") or ""))
+                emb = node.get("embedUrl") or ""
+                if emb and isinstance(emb, str) and ("video" in t or "media" in t or not t):
+                    add_iframe(emb)
+                if not _is_good_title(res.title) and isinstance(node.get("name"), str) and _is_good_title(node["name"]):
+                    res.title = node["name"].strip()[:200]
                 for v in node.values():
                     if isinstance(v, (dict, list)):
                         stack.append(v)
@@ -716,7 +1300,7 @@ def extract_from_html(url: str, html: str, title_hint: str = "") -> tuple[Extrac
             fb_url = next((u for _sc, u, k in cands[1:] if k != "stream"), "")
             add_item(best_url, best_kind, fallback_url=fb_url)
 
-    # 3. Inline scripts: escaped URLs, player config JSON, URL-encoded URLs, and atob(...) URLs
+    # 3. Inline scripts: escaped/hex URLs, Dean Edwards packed JS, player config JSON, URL-encoded & atob(...) URLs
     scripts = list(re.finditer(r"""<script\b([^>]*)>(.*?)</script>""", html, re.IGNORECASE | re.DOTALL))
     has_scripts = any(
         "src=" in _parse_attrs(s.group(1)) or "json" not in _parse_attrs(s.group(1)).get("type", "").lower()
@@ -726,39 +1310,47 @@ def extract_from_html(url: str, html: str, title_hint: str = "") -> tuple[Extrac
         s_body = sm.group(2)
         if not s_body:
             continue
-        norm_body = (
-            s_body.replace("\\/", "/")
-            .replace("\\x2f", "/").replace("\\x2F", "/")
-            .replace("\\u002f", "/").replace("\\u002F", "/")
-            .replace("\\u0026", "&").replace("&amp;", "&")
-        )
-        for um in _PLAYER_KEY_RE.finditer(norm_body):
-            u = um.group(1)
-            add_item(u, "stream" if _ext_of(u) in _STREAM_EXTS else "video")
-        for um in _MEDIA_URL_RE.finditer(norm_body):
-            u = um.group(1)
-            ext = _ext_of(u)
-            kind = "stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video")
-            add_item(u, kind)
-        for em in _ENCODED_MEDIA_RE.finditer(norm_body):
-            u = urllib.parse.unquote(em.group(1))
-            ext = _ext_of(u)
-            kind = "stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video")
-            add_item(u, kind)
-        for am in _ATOB_RE.finditer(s_body):
-            try:
-                dec = base64.b64decode(am.group(1)).decode("utf-8", "ignore").strip()
-            except Exception:  # noqa: BLE001
-                continue
-            if dec.startswith(("http://", "https://", "//", "/")) and _ext_of(dec) in (_STREAM_EXTS | _VIDEO_EXTS | _AUDIO_EXTS):
-                ext = _ext_of(dec)
+        chunks = [s_body, *unpack_packer_js(s_body)]
+        for body_part in chunks:
+            norm_body = (
+                body_part.replace("\\/", "/")
+                .replace("\\u002f", "/").replace("\\u002F", "/")
+                .replace("\\u0026", "&").replace("&amp;", "&")
+            )
+            if "\\x" in norm_body:
+                norm_body = _HEX_ESC_RE.sub(
+                    lambda hm: chr(int(hm.group(1), 16)) if 32 <= int(hm.group(1), 16) < 127 else hm.group(0),
+                    norm_body,
+                )
+            for um in _PLAYER_KEY_RE.finditer(norm_body):
+                u = um.group(1)
+                ext = _ext_of(u)
                 kind = "stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video")
-                add_item(dec, kind)
-            elif dec.startswith("{"):
-                for um in _MEDIA_URL_RE.finditer(dec.replace("\\/", "/")):
-                    u = um.group(1)
-                    ext = _ext_of(u)
-                    add_item(u, "stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video"))
+                add_item(u, kind)
+            for um in _MEDIA_URL_RE.finditer(norm_body):
+                u = um.group(1)
+                ext = _ext_of(u)
+                kind = "stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video")
+                add_item(u, kind)
+            for em in _ENCODED_MEDIA_RE.finditer(norm_body):
+                u = urllib.parse.unquote(em.group(1))
+                ext = _ext_of(u)
+                kind = "stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video")
+                add_item(u, kind)
+            for am in _ATOB_RE.finditer(body_part):
+                try:
+                    dec = base64.b64decode(am.group(1)).decode("utf-8", "ignore").strip()
+                except Exception:  # noqa: BLE001
+                    continue
+                if dec.startswith(("http://", "https://", "//", "/")) and _ext_of(dec) in (_STREAM_EXTS | _VIDEO_EXTS | _AUDIO_EXTS):
+                    ext = _ext_of(dec)
+                    kind = "stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video")
+                    add_item(dec, kind)
+                elif dec.startswith("{"):
+                    for um in _MEDIA_URL_RE.finditer(dec.replace("\\/", "/")):
+                        u = um.group(1)
+                        ext = _ext_of(u)
+                        add_item(u, "stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video"))
 
     # 4. OpenGraph / Twitter / schema.org video & audio meta tags (skip passive og:video if a stream was already found)
     has_stream = any(it.kind == "stream" for it in res.items)
@@ -773,16 +1365,6 @@ def extract_from_html(url: str, html: str, title_hint: str = "") -> tuple[Extrac
             add_item(val, "audio")
 
     # 5. Embedded iframes & twitter:player / object / embed
-    iframes: list[str] = []
-
-    def add_iframe(raw_src: str):
-        u = _clean_escaped_url(raw_src, base_url)
-        if not u:
-            return
-        host = _host_of(u)
-        if host and not any(host.endswith(s) for s in _SKIP_IFRAME_HOSTS) and u not in iframes:
-            iframes.append(u)
-
     for im in re.finditer(r"""<iframe\b([^>]+)>""", html, re.IGNORECASE):
         attrs = _parse_attrs(im.group(1))
         for attr in ("src", "data-src", "data-lazy-src", "data-litespeed-src", "data-embed", "data-iframe-src"):
@@ -802,7 +1384,7 @@ def extract_from_html(url: str, html: str, title_hint: str = "") -> tuple[Extrac
         add_iframe(tp)
 
     # 6. JDownloader-style downloadable <a href> files (only when no stream/video player was found)
-    if not res.items:
+    if not res.items and not want_images:
         for am in re.finditer(r"""<a\b([^>]+)>(.*?)</a>""", html, re.IGNORECASE | re.DOTALL):
             attrs = _parse_attrs(am.group(1))
             href = attrs.get("href") or ""
@@ -823,10 +1405,20 @@ def extract_from_html(url: str, html: str, title_hint: str = "") -> tuple[Extrac
                     kind = "video"
                 elif ext in _AUDIO_EXTS:
                     kind = "audio"
+                elif ext in _IMAGE_EXTS:
+                    kind = "image"
                 else:
                     kind = "file"
                 add_item(u, kind, link_title)
 
+    # 7. Page images: always extracted in image mode, or when no video/stream/audio/file was found on the page
+    if want_images or not res.items:
+        for img_item in _extract_images_from_html(html, base_url, title=res.title, meta=meta, upgrade=upgrade_images):
+            if img_item.url not in seen:
+                seen.add(img_item.url)
+                res.items.append(img_item)
+
+    res.items = _rank_and_collapse_videos(res.items)
     # Prefer streaming manifests or video/audio over generic fallback items when ordered
     priority = {"stream": 0, "video": 1, "audio": 2, "file": 3, "image": 4}
     res.items.sort(key=lambda it: priority.get(it.kind, 9))
@@ -858,12 +1450,21 @@ def _merge_sniff_result(
     url: str,
     threads_mode: bool = False,
     target_code: str = "",
+    want_images: bool = False,
+    upgrade_images: bool = True,
 ) -> ExtractionResult:
-    """Populate *res* from headless browser capture (manifests, GraphQL JSON, progressive media, DOM)."""
+    """Populate *res* from headless browser capture (manifests, GraphQL JSON, progressive media, DOM, images)."""
     if sniff.cookies_text:
         res.cookies_text = sniff.cookies_text
     if sniff.live:
         res.live = True
+    best_title = (
+        sniff.title if _is_good_title(sniff.title) else
+        sniff.heading if _is_good_title(sniff.heading) else
+        res.title or sniff.title or sniff.heading
+    )
+    if best_title and not _is_good_title(res.title):
+        res.title = best_title
 
     if threads_mode:
         payloads = list(_iter_json_payloads(sniff.html)) if sniff.html else []
@@ -875,7 +1476,7 @@ def _merge_sniff_result(
         t_res = parse_threads_payloads(payloads, sniff.url or url, target_code=target_code)
         if t_res.items:
             res.site = "Threads"
-            res.title = res.title or t_res.title or sniff.title
+            res.title = res.title or t_res.title or best_title
             res.items.extend(t_res.items)
             return res
 
@@ -888,12 +1489,12 @@ def _merge_sniff_result(
     seen = {it.url for it in res.items} | hidden_variants
     # 1. Non-DRM HLS / DASH manifests captured over CDP network
     for man in sniff.manifests:
-        if man["url"] not in seen:
+        if man["url"] not in seen and not _is_ad_url(man["url"]):
             seen.add(man["url"])
             res.items.append(ExtractedItem(
                 url=man["url"],
                 kind="stream",
-                title=sniff.title or res.title,
+                title=best_title or res.title,
                 ext="m3u8" if man["kind"] == "hls" else "mpd",
                 headers=man.get("headers") or {},
             ))
@@ -903,13 +1504,13 @@ def _merge_sniff_result(
         m_url = m["url"]
         if "bytestart=" in m_url.lower() or "byteend=" in m_url.lower():
             m_url = strip_byte_range(m_url)
-        if m_url in seen or _is_page_asset(m_url):
+        if m_url in seen or not _is_video_candidate(m_url):
             continue
         seen.add(m_url)
         res.items.append(ExtractedItem(
             url=m_url,
             kind=m["kind"],
-            title=sniff.title or res.title,
+            title=best_title or res.title,
             ext=_ext_of(m_url),
             headers=m.get("headers") or {},
             size=int(m.get("size") or 0),
@@ -917,13 +1518,16 @@ def _merge_sniff_result(
 
     # 3. Rendered DOM & GraphQL JSON bodies
     if sniff.html:
-        dom_res, _iframes, _dyn = extract_from_html(sniff.url or url, sniff.html, title_hint=sniff.title)
-        if not res.title:
+        dom_res, _iframes, _dyn = extract_from_html(
+            sniff.url or url, sniff.html, title_hint=best_title,
+            want_images=want_images, upgrade_images=upgrade_images,
+        )
+        if not _is_good_title(res.title) and dom_res.title:
             res.title = dom_res.title
-        # If CDP already captured live manifests/media, only supplement with other streams (avoid passive fallbacks)
-        have_network = bool(res.items)
+        # If CDP already captured live manifests/media, only supplement with other streams (unless image mode)
+        have_network = any(it.kind in ("stream", "video", "audio") for it in res.items)
         for it in dom_res.items:
-            if have_network and it.kind != "stream":
+            if have_network and not want_images and it.kind != "stream":
                 continue
             if it.url not in seen:
                 seen.add(it.url)
@@ -931,28 +1535,53 @@ def _merge_sniff_result(
 
     for jp in sniff.json_payloads:
         body = jp.get("body") or ""
-        for um in _PLAYER_KEY_RE.finditer(body):
+        norm = body.replace("\\/", "/")
+        for um in _PLAYER_KEY_RE.finditer(norm):
             u = _clean_escaped_url(um.group(1), sniff.url or url)
-            if u and u not in seen and not _is_page_asset(u):
-                seen.add(u)
-                res.items.append(ExtractedItem(
-                    url=u,
-                    kind="stream" if _ext_of(u) in _STREAM_EXTS else "video",
-                    title=sniff.title or res.title,
-                    ext=_ext_of(u),
-                ))
-        for um in _MEDIA_URL_RE.finditer(body):
-            u = _clean_escaped_url(um.group(1), sniff.url or url)
-            if u and u not in seen and not _is_page_asset(u):
+            if u and u not in seen and _is_video_candidate(u):
                 seen.add(u)
                 ext = _ext_of(u)
                 res.items.append(ExtractedItem(
                     url=u,
                     kind="stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video"),
-                    title=sniff.title or res.title,
+                    title=best_title or res.title,
+                    ext=ext,
+                ))
+        for um in _MEDIA_URL_RE.finditer(norm):
+            u = _clean_escaped_url(um.group(1), sniff.url or url)
+            if u and u not in seen and _is_video_candidate(u):
+                seen.add(u)
+                ext = _ext_of(u)
+                res.items.append(ExtractedItem(
+                    url=u,
+                    kind="stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video"),
+                    title=best_title or res.title,
                     ext=ext,
                 ))
 
+    # 4. Rendered high-res DOM images (in image mode or when no video/stream was found)
+    if want_images or not any(it.kind in ("stream", "video", "audio") for it in res.items):
+        for im in getattr(sniff, "images", None) or []:
+            orig = _clean_escaped_url(im.get("url") or "", sniff.url or url)
+            if not orig or _is_likely_icon_or_tracker(orig, {}):
+                continue
+            upgraded = upgrade_image_url(orig) if upgrade_images else None
+            final = upgraded or orig
+            if final in seen or orig in seen:
+                continue
+            seen.add(final)
+            seen.add(orig)
+            res.items.append(ExtractedItem(
+                url=final,
+                kind="image",
+                title=(im.get("alt") or best_title or res.title)[:200],
+                ext=_ext_of(final) or _ext_of(orig),
+                fallback_url=orig if (upgraded and upgraded != orig) else "",
+                width=int(im.get("w") or 0),
+                height=int(im.get("h") or 0),
+            ))
+
+    res.items = _rank_and_collapse_videos(res.items)
     if sniff.drm and not res.items:
         res.drm = sniff.drm
     return res
@@ -963,6 +1592,8 @@ def _filter_by_mode(items: list[ExtractedItem], mode: str) -> list[ExtractedItem
         return [it for it in items if it.kind in ("stream", "video")]
     if mode == "audio":
         return [it for it in items if it.kind in ("stream", "audio", "video")]
+    if mode == "images":
+        return [it for it in items if it.kind == "image"]
     return items
 
 
@@ -1237,16 +1868,33 @@ def extract_media(
     cancel_event: threading.Event | None = None,
     allow_browser: bool = True,
     note=None,
+    *,
+    proxy: str = "",
+    force_browser: bool = False,
+    upgrade_images: bool = True,
 ) -> ExtractionResult:
-    """Universal extractor combining curl_cffi TLS, file hosts, static HTML/JS mining, iframes, and headless CDP sniffing."""
-    if is_threads_url(url):
+    """Universal extractor combining curl_cffi TLS, file hosts, static/packed HTML/JS mining, 2-hop iframes, and headless CDP sniffing."""
+    want_images = mode == "images"
+    if not url.lower().startswith(("http://", "https://")):  # never read a local file (file://) for a page
+        return ExtractionResult(url=url, error="only http(s) links can be downloaded")
+    if is_threads_url(url) and not force_browser:
         return extract_threads(url, cookie_file=cookie_file, cancel_event=cancel_event, allow_browser=allow_browser, note=note)
+
+    if force_browser and allow_browser:
+        hdrs = {"Referer": referer} if referer else None
+        sniff = sniff_page(url, cookie_file=cookie_file, headers=hdrs, cancel_event=cancel_event, note=note, proxy=proxy)
+        res = _merge_sniff_result(
+            ExtractionResult(url=url), sniff, url,
+            threads_mode=is_threads_url(url), want_images=want_images, upgrade_images=upgrade_images,
+        )
+        res.items = _filter_by_mode(res.items, mode)
+        return res
 
     rewritten = resolve_file_host(url)
     target_url = rewritten or url
 
     final_url, status, r_hdrs, html, is_direct, cookies_text = fetch_page_curl(
-        target_url, cookie_file=cookie_file, referer=referer
+        target_url, cookie_file=cookie_file, referer=referer, proxy=proxy,
     )
     if is_direct:
         return _direct_result(final_url, status, r_hdrs, cookies_text)
@@ -1271,7 +1919,7 @@ def extract_media(
         for pat in (_PLAYER_KEY_RE, _MEDIA_URL_RE):
             for um in pat.finditer(norm):
                 u = _clean_escaped_url(um.group(1), final_url)
-                if u and u not in seen_j:
+                if u and u not in seen_j and _is_video_candidate(u):
                     seen_j.add(u)
                     ext = _ext_of(u)
                     res.items.append(ExtractedItem(
@@ -1279,12 +1927,14 @@ def extract_media(
                         kind="stream" if ext in _STREAM_EXTS else ("audio" if ext in _AUDIO_EXTS else "video"),
                         ext=ext,
                     ))
-        res.items = _filter_by_mode(res.items, mode)
+        res.items = _filter_by_mode(_rank_and_collapse_videos(res.items), mode)
         if res.items:
             return res
 
     if html:
-        res, iframes, has_dynamic = extract_from_html(final_url, html)
+        res, iframes, has_dynamic = extract_from_html(
+            final_url, html, want_images=want_images, upgrade_images=upgrade_images,
+        )
         res.cookies_text = cookies_text
         res.status = status
         res.items = _filter_by_mode(res.items, mode)
@@ -1299,62 +1949,91 @@ def extract_media(
             if host_res.items:
                 return host_res
 
-    # Inspect embedded player iframes one hop deep when no media found on outer page
-    if not res.items and iframes:
-        for frame_url in iframes[:4]:
+    # Inspect embedded player iframes up to 2 hops deep when no video/stream was found on outer page
+    only_images = bool(res.items) and all(it.kind == "image" for it in res.items)
+    if (not res.items or (only_images and not want_images)) and iframes and not want_images:
+        frame_queue: list[tuple[str, str, int]] = [(f, final_url, 1) for f in iframes[:6]]
+        visited_frames: set[str] = {final_url}
+        found_video_items: list[ExtractedItem] = []
+        while frame_queue and not found_video_items:
+            frame_url, frame_ref, depth = frame_queue.pop(0)
+            if frame_url in visited_frames or depth > 2:
+                continue
+            visited_frames.add(frame_url)
             if is_threads_url(frame_url):
                 f_res = extract_threads(frame_url, cookie_file=cookie_file, cancel_event=cancel_event, allow_browser=False)
                 if f_res.items:
-                    res.items.extend(f_res.items)
+                    found_video_items.extend(f_res.items)
                     res.title = res.title or f_res.title
                     res.site = res.site or f_res.site
                     break
             known_site = _ytdlp_known_extractor(frame_url)
-            if known_site and mode != "images":
-                res.items.append(ExtractedItem(
+            if known_site:
+                found_video_items.append(ExtractedItem(
                     url=frame_url,
                     kind="video",
                     title=res.title,
-                    headers={"Referer": final_url},
+                    headers={"Referer": frame_ref},
                 ))
                 break
             f_url, _f_st, fh, f_html, f_direct, f_cookies = fetch_page_curl(
-                frame_url, cookie_file=cookie_file, referer=final_url
+                frame_url, cookie_file=cookie_file, referer=frame_ref, proxy=proxy,
             )
             if f_direct:
                 d_res = _direct_result(f_url, _f_st, fh, f_cookies)
                 for it in d_res.items:
                     it.title = res.title or it.title
-                res.items.extend(d_res.items)
+                found_video_items.extend(d_res.items)
                 res.cookies_text = res.cookies_text or f_cookies
                 break
             f_man = _manifest_item_if_any(f_url, fh, f_html)
             if f_man:
                 f_man.title = res.title
-                f_man.headers = {"Referer": final_url}
-                res.items.append(f_man)
+                f_man.headers = {"Referer": frame_ref}
+                found_video_items.append(f_man)
                 break
             if f_html:
-                f_res, _fi, f_dyn = extract_from_html(f_url, f_html, title_hint=res.title)
+                f_res, sub_iframes, f_dyn = extract_from_html(
+                    f_url, f_html, title_hint=res.title, want_images=False, upgrade_images=upgrade_images,
+                )
                 if f_dyn:
                     has_dynamic = True
-                if f_res.items:
-                    for it in f_res.items:
-                        if res.title and (not it.title or it.title == f_res.title):
+                f_vids = [it for it in _filter_by_mode(f_res.items, mode) if it.kind in ("stream", "video", "audio")]
+                if f_vids:
+                    for it in f_vids:
+                        if res.title and (not it.title or it.title == f_res.title or not _is_good_title(it.title)):
                             it.title = res.title
-                    res.items.extend(_filter_by_mode(f_res.items, mode))
+                        it.headers.setdefault("Referer", f_url)
+                    found_video_items.extend(f_vids)
                     break
+                if depth < 2:
+                    for sf in sub_iframes[:3]:
+                        if sf not in visited_frames:
+                            frame_queue.append((sf, f_url, depth + 1))
+        if found_video_items:
+            res.items = _rank_and_collapse_videos(found_video_items)
 
-    # Escalate to headless Chromium only when the page has JS/iframes or bot-blocked status
+    # Escalate to headless Chromium when the page has JS/iframes or bot-blocked status and no real media yet
+    only_images = bool(res.items) and all(it.kind == "image" for it in res.items)
     need_browser = (
         allow_browser
-        and not res.items
+        and (not res.items or (only_images and not want_images and bool(iframes)))
         and (has_dynamic or status in (0, 403, 429, 503))
     )
     if need_browser:
         hdrs = {"Referer": referer} if referer else None
-        sniff = sniff_page(url, cookie_file=cookie_file, headers=hdrs, cancel_event=cancel_event, note=note)
-        res = _merge_sniff_result(res, sniff, url)
-        res.items = _filter_by_mode(res.items, mode)
+        sniff = sniff_page(url, cookie_file=cookie_file, headers=hdrs, cancel_event=cancel_event, note=note, proxy=proxy)
+        sniff_res = _merge_sniff_result(
+            ExtractionResult(url=final_url, title=res.title, cookies_text=res.cookies_text),
+            sniff, url, want_images=want_images, upgrade_images=upgrade_images,
+        )
+        sniff_res.items = _filter_by_mode(sniff_res.items, mode)
+        if sniff_res.items:
+            # Prefer real browser-captured videos/streams over fallback images found in static HTML
+            if only_images and any(it.kind in ("stream", "video", "audio") for it in sniff_res.items):
+                sniff_res.items = [it for it in sniff_res.items if it.kind in ("stream", "video", "audio")]
+            res = sniff_res
+        elif sniff_res.drm and not res.items:
+            res.drm = sniff_res.drm
 
     return res

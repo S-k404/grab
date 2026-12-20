@@ -9,6 +9,86 @@
 // ---------------------------------------------------------------- runs in the page
 
 /**
+ * Neutralize transparent clickjacking overlays and ad-popup traps before clicking videos or buttons,
+ * without touching legitimate video players or same-site controls. Returns how many overlays were disarmed.
+ */
+export function crawlGuard() {
+  let disarmed = 0;
+  const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+  const roots = [document];
+  const all = [];
+  for (let i = 0; i < roots.length && all.length < 8000; i++) {
+    for (const el of roots[i].querySelectorAll("*")) {
+      all.push(el);
+      if (el.shadowRoot && roots.length < 200) roots.push(el.shadowRoot);
+    }
+  }
+  const videos = all.filter((el) => el.localName === "video").map((v) => v.getBoundingClientRect()).filter((r) => r.width >= 60 && r.height >= 40);
+  const overlapsVideo = (r) => videos.some((v) => {
+    const w = Math.min(r.right, v.right) - Math.max(r.left, v.left);
+    const h = Math.min(r.bottom, v.bottom) - Math.max(r.top, v.top);
+    return w > 0 && h > 0 && (w * h) / Math.max(1, v.width * v.height) > 0.35;
+  });
+  for (const el of all) {
+    const tag = el.localName;
+    if (tag === "video" || tag === "audio" || tag === "iframe" || tag === "body" || tag === "html" || tag === "button") continue;
+    if (el.hasAttribute?.("data-grab-crawl") || el.hasAttribute?.("data-grab-dl")) continue;
+    let st;
+    try { st = getComputedStyle(el); } catch { continue; }
+    if (st.display === "none" || st.visibility === "hidden" || st.pointerEvents === "none") continue;
+    if (st.position !== "fixed" && st.position !== "absolute") continue;
+    const z = parseInt(st.zIndex, 10) || 0;
+    const r = el.getBoundingClientRect();
+    if (r.width < 120 || r.height < 80) continue;
+    const isFull = r.width >= vw * 0.55 && r.height >= vh * 0.55;
+    const coversPlayer = overlapsVideo(r);
+    if (!isFull && !coversPlayer) continue;
+    if (el.querySelector("video, audio, iframe")) continue;
+    const txt = (el.innerText || "").trim();
+    const invisible = parseFloat(st.opacity || "1") <= 0.05 || (st.backgroundColor === "rgba(0, 0, 0, 0)" && !txt && !el.querySelector("img, svg, canvas"));
+    const blankTrap = tag === "a" && (el.getAttribute("target") === "_blank" || /^javascript:/i.test(el.getAttribute("href") || "")) && (!txt || invisible);
+    const highBlank = z >= 999 && invisible;
+    if (blankTrap || highBlank || (coversPlayer && invisible && tag !== "video")) {
+      el.style.setProperty("pointer-events", "none", "important");
+      if (blankTrap || (isFull && invisible)) el.style.setProperty("display", "none", "important");
+      el.setAttribute("data-grab-overlay", "1");
+      disarmed++;
+    }
+  }
+  return disarmed;
+}
+
+/**
+ * Extract the clearest human title for the current page/video (og:title, JSON-LD VideoObject name, h1, or document.title),
+ * avoiding generic placeholder titles like "Just a moment...", "Redirecting...", "Embed", or "Player".
+ */
+export function crawlBestTitle() {
+  const BAD = /^(just a moment\.{0,3}|attention required!?|please wait\.{0,3}|loading\.{0,3}|redirecting\.{0,3}|embed|player|video player|watch|untitled|home|index)$/i;
+  const ok = (s) => {
+    const t = String(s || "").replace(/\s+/g, " ").trim();
+    return t.length >= 2 && !BAD.test(t) ? t.slice(0, 200) : "";
+  };
+  const og = document.querySelector('meta[property="og:title"]')?.getAttribute("content");
+  const tw = document.querySelector('meta[name="twitter:title"]')?.getAttribute("content");
+  let ldName = "";
+  for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+    try {
+      const stack = [JSON.parse(s.textContent || "{}")];
+      while (stack.length && !ldName) {
+        const n = stack.pop();
+        if (Array.isArray(n)) stack.push(...n);
+        else if (n && typeof n === "object") {
+          if (/video|movie|episode|media/i.test(String(n["@type"] || "")) && ok(n.name)) ldName = ok(n.name);
+          for (const v of Object.values(n)) if (v && typeof v === "object") stack.push(v);
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  const h1 = document.querySelector("h1")?.innerText;
+  return ok(ldName) || ok(og) || ok(tw) || ok(h1) || ok(document.title) || String(document.title || "").trim().slice(0, 200);
+}
+
+/**
  * Scroll down step by step so lazy pages load their videos, pressing "Load more" when the end is reached.
  * back: return to the top afterwards. Returns {steps, grew, atEnd, more}.
  */
@@ -209,6 +289,20 @@ export async function crawlAim(id, attr = "data-grab-crawl", allowLink = false) 
     if (!inner || inner === target) break;
     target = inner;
   }
+  // If a transparent clickjacking overlay sits right on top of the video/button, disarm it and re-aim
+  for (let strip = 0; strip < 3 && target && target !== el && !el.contains(target) && !target.contains?.(el) && target.localName !== "iframe"; strip++) {
+    const ts = getComputedStyle(target);
+    const invisible = parseFloat(ts.opacity || "1") <= 0.05 || (ts.backgroundColor === "rgba(0, 0, 0, 0)" && !(target.innerText || "").trim() && !target.querySelector("video, audio, img"));
+    const blankLink = target.localName === "a" && target.getAttribute("target") === "_blank" && !target.querySelector("video, img");
+    if (!invisible && !blankLink) break;
+    target.style.setProperty("pointer-events", "none", "important");
+    target = document.elementFromPoint(x, y) || el;
+    while (target?.shadowRoot) {
+      const inner = target.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === target) break;
+      target = inner;
+    }
+  }
   // a real click lands on whatever is on top: only safe when that's the thing itself (or something inside the same player)
   const covered = target !== el && !el.contains(target) && !target.contains?.(el) && target.localName !== "iframe";
   const link = linkOf(target);
@@ -220,9 +314,15 @@ export async function crawlAim(id, attr = "data-grab-crawl", allowLink = false) 
 export function crawlFrameAt(href) {
   const norm = (u) => { try { const x = new URL(u, location.href); x.hash = ""; return x.href; } catch { return ""; } };
   const path = (u) => { try { const x = new URL(u, location.href); return x.origin + x.pathname; } catch { return ""; } };
+  const orig = (u) => { try { return new URL(u, location.href).origin; } catch { return ""; } };
   const frames = [...document.querySelectorAll("iframe, frame")];
   let hits = frames.filter((f) => f.src && norm(f.src) === norm(href));
   if (!hits.length) hits = frames.filter((f) => f.src && path(f.src) === path(href));
+  if (!hits.length) hits = frames.filter((f) => f.src && orig(f.src) === orig(href));
+  if (!hits.length) {
+    // Embedded player iframe redirected to another domain/token URL: match if there is one main player-sized iframe
+    hits = frames.filter((f) => { const r = f.getBoundingClientRect(); return r.width >= 200 && r.height >= 120; });
+  }
   if (hits.length !== 1) return null;
   const f = hits[0];
   f.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -299,11 +399,16 @@ export function crawlPause() {
   return true;
 }
 
-/** Close whatever the click opened over the page (a lightbox, a player dialog): Escape, then a close button. */
+/** Close whatever the click opened over the page (a lightbox, a player dialog, an ad popup modal): Escape, then a close button. */
 export async function crawlDismiss() {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const open = () => [...document.querySelectorAll("dialog[open], [role=dialog], [aria-modal=true], .modal.show, .modal.open, .lightbox, .fancybox-container, .mfp-wrap")]
-    .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 100 && r.height > 100 && getComputedStyle(el).display !== "none"; });
+  const open = () => [...document.querySelectorAll(
+    "dialog[open], [role=dialog], [aria-modal=true], .modal.show, .modal.open, .lightbox, .fancybox-container, .mfp-wrap, " +
+    "[class*='popup' i][style*='block'], [class*='interstitial' i], [id*='popup' i]"
+  )].filter((el) => {
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    return r.width > 100 && r.height > 100 && s.display !== "none" && s.visibility !== "hidden" && !el.querySelector("video:not([paused])");
+  });
   if (!open().length) return false;
   for (const t of [document.activeElement || document.body, document]) {
     t.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true }));
@@ -340,9 +445,9 @@ export function crawlDlMark() {
  */
 export function crawlDownloads(id, wholePage) {
   const DL = /download|herunterladen|t[ée]l[ée]charger|descargar|scaricare|baixar|скачать|загрузить|下载|下載|ダウンロード|다운로드|indir|pobierz|downloaden|ladda ner|stáhnout|letöltés|tải về|unduh/i;
-  const NOT = /\b(app|apps|application|extension|add-?on|browser|desktop|client|software|installer|setup|pdf|e-?book|brochure|catalog(ue)?|whitepaper|driver|firmware|font|theme|template|plugin|wallpaper|subtitles?|captions?|transcript|sheet|guide|manual|cv|resume)\b|app ?store|google ?play|play ?store|get it on/i;
+  const NOT = /\b(app|apps|application|extension|add-?on|browser|desktop|client|software|installer|setup|vpn|antivirus|cleaner|toolbar|pdf|e-?book|brochure|catalog(ue)?|whitepaper|driver|firmware|font|theme|template|plugin|wallpaper|subtitles?|captions?|transcript|sheet|guide|manual|cv|resume)\b|app ?store|google ?play|play ?store|get it on|fast download|download player|update player/i;
   const FILE = /\.(mp4|m4v|webm|mov|mkv|avi|flv|wmv|ts|mp3|m4a|aac|wav|flac|ogg|opus|jpe?g|png|gif|webp|avif|heic|zip)(\?|#|$)/i;
-  const BAD_HREF = /apps\.apple\.com|itunes\.apple\.com|play\.google\.com|microsoft\.com\/store|chrome\.google\.com\/webstore|chromewebstore|addons\.mozilla|\.(dmg|exe|msi|pkg|apk|ipa|deb|rpm|pdf|epub|docx?|xlsx?|pptx?)(\?|#|$)/i;
+  const BAD_HREF = /apps\.apple\.com|itunes\.apple\.com|play\.google\.com|microsoft\.com\/store|chrome\.google\.com\/webstore|chromewebstore|addons\.mozilla|doubleclick\.net|googlesyndication\.com|popads\.net|popcash\.net|propellerads\.com|exoclick\.com|juicyads\.com|trafficjunky\.net|hilltopads\.net|adsterra\.com|clickadu\.com|tsyndicate\.com|realsrv\.com|\.(dmg|exe|msi|pkg|apk|ipa|deb|rpm|pdf|epub|docx?|xlsx?|pptx?)(\?|#|$)/i;
   const VIDEO_PAGE = /\/(watch|video|videos|v|clip|clips|reel|reels|embed|player|movie|episode)s?\b/i;
   const roots = [document], all = [];
   for (let i = 0; i < roots.length && all.length < 12000; i++) {
@@ -558,6 +663,21 @@ export async function crawlRecord(id, maxSeconds, rid) {
 // links a crawler must never open: they log you out, change things, or aren't pages
 const UNSAFE = /log-?out|sign-?out|logoff|delete|remove|unsubscribe|deactivate|\/cart\b|checkout|\/settings|\/account|\/admin|\/edit\b|\/report\b|\/block\b|\/share\b|action=|\/api\//i;
 const NOT_PAGE = /\.(jpe?g|png|gif|webp|avif|svg|ico|css|js|mjs|json|xml|rss|atom|zip|rar|7z|tar|gz|pdf|exe|dmg|pkg|apk|mp4|m4v|webm|mov|mkv|mp3|m4a|wav|flac|m3u8|mpd)(\?|$)/i;
+const FALSE_TAB_HOSTS = /(^|\.)(doubleclick\.net|googlesyndication\.com|adnxs\.com|popads\.net|popcash\.net|propellerads\.com|exoclick\.com|juicyads\.com|trafficjunky\.net|hilltopads\.net|adsterra\.com|clickadu\.com|tsyndicate\.com|realsrv\.com|taboola\.com|outbrain\.com|onclickalgo\.com|onclkds\.com|acscdn\.com|pushame\.com|monetag\.com|richads\.com|adcash\.com|popunder\.net)$/i;
+
+/** Is a newly opened tab/popup a false ad/redirect tab rather than a downloadable file or same-site page? */
+export function isFalseTabUrl(href, site = "") {
+  if (!href || /^(about:blank|javascript:|data:)/i.test(href)) return true;
+  let u;
+  try { u = new URL(href); } catch { return true; }
+  if (!/^https?:$/.test(u.protocol)) return true;
+  const host = u.hostname.toLowerCase().replace(/^(www|m|mobile)\./, "");
+  if (FALSE_TAB_HOSTS.test(host)) return true;
+  if (fileLike(href)) return false;
+  if (site && (host === site || host.endsWith("." + site))) return false;
+  // External non-file tab opened during a video/button click is almost always an ad popup/popunder
+  return Boolean(site);
+}
 
 /** May the crawl open this link? Same site only (subdomains count), http(s), and nothing that changes things. */
 export function followable(href, site) {
@@ -625,7 +745,8 @@ export function dlPath(folder, filename, title = "", mime = "") {
       : /image\/(jpe?g|png|gif|webp|avif)/.test(mime) ? mime.split("/")[1].replace("jpeg", "jpg") : "";
   }
   const digits = (stem.match(/\d/g) || []).length;
-  const opaque = /^(download|file|video|media|index|get|stream|blob|play(back)?|source|untitled)$/i.test(stem) || /^[a-f0-9-]{8,}$/i.test(stem)
+  const opaque = /^(download|file|video|media|index|master|playlist|get|stream|blob|play(back)?|source|output|movie|watch|player|v|untitled|(4320|2160|1440|1080|720|540|480|360|240)p?|(video|stream|clip)[_-]?(hd|sd|uhd|fhd|\d{3,4}p?)|hd|sd)$/i.test(stem)
+    || /^[a-f0-9-]{8,}$/i.test(stem)
     || (/^[\w-]{8,}$/.test(stem) && digits / stem.length >= 0.25);
   const nice = opaque && cleanPart(title, 100) ? cleanPart(title, 100) : stem;
   const name = ext ? `${nice}.${ext}` : nice;

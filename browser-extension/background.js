@@ -4,10 +4,10 @@
 // where you turned auto-download on, every video the page plays. It also takes what the pages' own
 // "Grab" buttons (overlay.js, reddit.js) and the Alt+Shift+D hotkey ask for.
 
-import { classify, explain, parseHls, dashHasDrm, dashIsLive, label, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey, sniffable, sniffKind } from "./detect.js";
+import { classify, explain, parseHls, parseDash, dashHasDrm, dashIsLive, label, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey, sniffable, sniffKind, pendingSplit } from "./detect.js";
 import { scanPage, scanStreams, mergeScans, pickItems } from "./scan.js";
-import { crawlScroll, crawlTargets, crawlAim, crawlFrameAt, crawlPlay, crawlPause, crawlDismiss, crawlDlMark, crawlDownloads, crawlTap, crawlNext,
-         crawlLinks, crawlBiggestVideo, crawlRecord, followable, pageKey, crawlResults, fileLike, dlPath, dlFolder, crawlSettings, longEnough,
+import { crawlGuard, crawlBestTitle, crawlScroll, crawlTargets, crawlAim, crawlFrameAt, crawlPlay, crawlPause, crawlDismiss, crawlDlMark, crawlDownloads, crawlTap, crawlNext,
+         crawlLinks, crawlBiggestVideo, crawlRecord, followable, isFalseTabUrl, pageKey, crawlResults, fileLike, dlPath, dlFolder, crawlSettings, longEnough,
          pageList, parseEvery, dueChecks, retryable } from "./crawl.js";
 import "./media.js";  // globalThis.grabMedia
 
@@ -36,10 +36,10 @@ function visible(t) {
   return (t?.items || []).filter((i) => !i.hidden);
 }
 
-// the stream most likely to be the video you mean: a playlist over a plain file, then the highest quality
+// the stream most likely to be the video you mean: video over audio-only, a playlist over a plain file, then highest quality
 function bestStream(tabId) {
   return visible(tabs.get(tabId)).filter((i) => !i.drm)
-    .sort((a, b) => (b.manifest - a.manifest) || ((b.maxHeight || 0) - (a.maxHeight || 0)))[0];
+    .sort((a, b) => (Number(!b.audio) - Number(!a.audio)) || (b.manifest - a.manifest) || ((b.maxHeight || 0) - (a.maxHeight || 0)))[0];
 }
 
 function badge(tabId) {
@@ -60,6 +60,69 @@ function tabState(tabId) {
 }
 
 // ---------------------------------------------------------------- detection
+
+// Capture real request headers (Referer from iframes, Origin, Authorization, custom playback tokens) per request
+const reqHeadersById = new Map();
+const MAX_REQ_HDRS = 400;
+function recordReqHeaders(d) {
+  if (!d?.requestId || !d.requestHeaders?.length) return;
+  const keep = {};
+  for (const h of d.requestHeaders) {
+    const lk = (h.name || "").toLowerCase();
+    if (lk === "referer" || lk === "origin" || lk === "authorization" || lk.startsWith("x-")) {
+      if (h.value) keep[h.name] = h.value;
+    }
+  }
+  if (!Object.keys(keep).length) return;
+  reqHeadersById.set(d.requestId, keep);
+  if (reqHeadersById.size > MAX_REQ_HDRS) {
+    const oldest = reqHeadersById.keys().next().value;
+    if (oldest !== undefined) reqHeadersById.delete(oldest);
+  }
+}
+try {
+  chrome.webRequest.onBeforeSendHeaders.addListener(
+    recordReqHeaders,
+    { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other", "object", "sub_frame"] },
+    ["requestHeaders", "extraHeaders"],
+  );
+} catch {
+  chrome.webRequest.onBeforeSendHeaders.addListener(
+    recordReqHeaders,
+    { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other", "object", "sub_frame"] },
+    ["requestHeaders"],
+  );
+}
+
+// Temporary session DNR rule so manifest reads/sniffs carry the real Referer/Origin that the player sent
+let inspectRuleSeq = 9000;
+async function fetchWithHeaders(url, reqHeaders, timeoutMs = 8000) {
+  const ref = Object.entries(reqHeaders || {}).find(([k]) => k.toLowerCase() === "referer")?.[1] || "";
+  const orig = Object.entries(reqHeaders || {}).find(([k]) => k.toLowerCase() === "origin")?.[1] || "";
+  const auth = Object.entries(reqHeaders || {}).find(([k]) => k.toLowerCase() === "authorization")?.[1] || "";
+  let ruleId = 0;
+  if (ref || orig) {
+    try {
+      const host = new URL(url).hostname;
+      ruleId = ++inspectRuleSeq;
+      if (inspectRuleSeq > 9899) inspectRuleSeq = 9000;
+      const mods = [];
+      if (ref) mods.push({ header: "Referer", operation: "set", value: ref });
+      if (orig) mods.push({ header: "Origin", operation: "set", value: orig });
+      await chrome.declarativeNetRequest.updateSessionRules({ addRules: [{
+        id: ruleId, priority: 1,
+        action: { type: "modifyHeaders", requestHeaders: mods },
+        condition: { requestDomains: [host], tabIds: [chrome.tabs.TAB_ID_NONE] },
+      }] }).catch(() => { ruleId = 0; });
+    } catch { ruleId = 0; }
+  }
+  try {
+    const headers = auth ? { Authorization: auth } : undefined;
+    return await fetch(url, { credentials: "include", cache: "force-cache", ...(headers ? { headers } : {}), signal: AbortSignal.timeout(timeoutMs) });
+  } finally {
+    if (ruleId) chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+  }
+}
 
 chrome.webRequest.onResponseStarted.addListener(
   (d) => { onResponse(withTab(d)).catch(() => {}); },
@@ -89,8 +152,10 @@ function withTab(d) {
 
 async function onResponse(d) {
   if (d.tabId < 0) return;
+  const reqHeaders = reqHeadersById.get(d.requestId) || null;
+  reqHeadersById.delete(d.requestId);
   let hit = classify(d);
-  if (!hit && sniffable(d)) hit = await sniff(d);
+  if (!hit && sniffable(d)) hit = await sniff(d, reqHeaders);
   const playing = loadsVideo(d);
   const why = hit ? null : explain(d);  // looked like media but wasn't offered: kept for "show everything the page loaded"
   if (!hit && !playing && !why) return;
@@ -102,13 +167,13 @@ async function onResponse(d) {
     scheduleAuto(d.tabId);
   }
   if (!hit) {
-    if (why) noteOther(d.tabId, t, d.url, why);
+    if (why) noteOther(d.tabId, t, d.url, why, reqHeaders);
     return;
   }
   if (t.items.some((i) => i.url === d.url)) return;
   if (t.items.some((i) => i.variants?.includes(d.url))) return;  // a quality level of a stream we already have
   const item = { url: d.url, kind: hit.kind, manifest: hit.manifest, size: hit.size, audio: hit.audio, direct: !!hit.direct,
-                 guessed: !!hit.guessed, time: Date.now(), hidden: false };
+                 guessed: !!hit.guessed, time: Date.now(), hidden: false, ...(reqHeaders ? { reqHeaders } : {}) };
   t.items.push(item);
   if (crawl.running && d.tabId === crawl.tabId) crawl.caught.push(item);  // the crawl keeps its own list: pages change under it
   if (t.items.length > MAX_ITEMS) t.items.splice(0, t.items.length - MAX_ITEMS);
@@ -119,12 +184,12 @@ async function onResponse(d) {
 
 // A response that doesn't say what it is: open it and see if it's an HLS or DASH playlist.
 const sniffed = new Map();  // tabId -> how many this page
-async function sniff(d) {
+async function sniff(d, reqHeaders = null) {
   const n = sniffed.get(d.tabId) || 0;
   if (n >= MAX_SNIFFS) return null;
   sniffed.set(d.tabId, n + 1);
   try {
-    const r = await fetch(d.url, { credentials: "include", cache: "force-cache", signal: AbortSignal.timeout(6000) });
+    const r = await fetchWithHeaders(d.url, reqHeaders, 6000);
     if (!r.ok) return null;
     const reader = r.body?.getReader();
     if (!reader) return null;
@@ -136,14 +201,14 @@ async function sniff(d) {
 }
 
 // Requests that looked like media but weren't offered. Pieces of a stream are only counted (a long video has hundreds).
-function noteOther(tabId, t, url, why) {
+function noteOther(tabId, t, url, why, reqHeaders = null) {
   if (why.why === "piece") {
     t.pieces = (t.pieces || 0) + 1;
     return;
   }
   t.other ||= [];
   if (t.other.some((o) => o.url === url)) return;
-  t.other.push({ url, why: why.why, kind: why.kind, size: why.size, direct: !!why.direct, time: Date.now() });
+  t.other.push({ url, why: why.why, kind: why.kind, size: why.size, direct: !!why.direct, time: Date.now(), ...(reqHeaders ? { reqHeaders } : {}) });
   if (t.other.length > MAX_OTHER) t.other.splice(0, t.other.length - MAX_OTHER);
   save(tabId);
 }
@@ -161,7 +226,7 @@ async function inspectManifest(tabId, item) {
 async function readManifest(tabId, item) {
   let text = "";
   try {
-    const r = await fetch(item.url, { credentials: "include", cache: "force-cache", signal: AbortSignal.timeout(8000) });
+    const r = await fetchWithHeaders(item.url, item.reqHeaders, 8000);
     if (!r.ok) return;
     text = (await r.text()).slice(0, 2_000_000);
   } catch { return; }  // some servers insist on the page as Referer; the download in Grab sends it
@@ -176,10 +241,14 @@ async function readManifest(tabId, item) {
       item.maxHeight = p.maxHeight;
       // its quality levels, plus its separate audio/subtitle tracks: all part of this one stream
       item.variants = [...p.variants.map((v) => v.url), ...p.renditions];
+      item.variantsInfo = [...new Map(
+        p.variants.filter((v) => v.height).sort((a, b) => (b.height - a.height) || ((b.bandwidth || 0) - (a.bandwidth || 0)))
+          .map((v) => [v.height, { height: v.height, bandwidth: v.bandwidth, codecs: v.codecs || "" }]),
+      ).values()];
       for (const other of t.items) if (item.variants.includes(other.url)) other.hidden = true;
       // length of the video: read one quality level's playlist
       try {
-        const r = await fetch(item.variants[0], { credentials: "include", cache: "force-cache", signal: AbortSignal.timeout(8000) });
+        const r = await fetchWithHeaders(item.variants[0], item.reqHeaders, 8000);
         const v = r.ok ? parseHls(await r.text(), item.variants[0]) : null;
         if (v && !v.master) { item.duration = v.duration; item.drm = item.drm || v.drm; item.live = v.live; }
       } catch { /* fine without */ }
@@ -190,8 +259,20 @@ async function readManifest(tabId, item) {
       if (t.items.some((o) => o.variants?.includes(item.url))) item.hidden = true;
     }
   } else if (item.kind === "DASH") {
-    item.drm = dashHasDrm(text);
-    item.live = dashIsLive(text);
+    const d = parseDash(text, item.url);
+    if (d) {
+      item.drm = d.drm;
+      item.live = d.live;
+      if (d.maxHeight) item.maxHeight = d.maxHeight;
+      if (d.duration) item.duration = d.duration;
+      item.variantsInfo = [...new Map(
+        d.variants.filter((v) => v.height).sort((a, b) => (b.height - a.height) || ((b.bandwidth || 0) - (a.bandwidth || 0)))
+          .map((v) => [v.height, { height: v.height, bandwidth: v.bandwidth, codecs: v.codecs || "" }]),
+      ).values()];
+    } else {
+      item.drm = dashHasDrm(text);
+      item.live = dashIsLive(text);
+    }
   }
 }
 
@@ -345,12 +426,19 @@ function friendly(status, error) {
   return e || (status ? `Grab said ${status}` : "Couldn't send it to Grab");
 }
 
-async function addToGrab(port, { url, page, title, now, auto, direct, once, kind }) {
+async function addToGrab(port, { url, page, title, now, auto, direct, once, kind, headers, quality, mode, cookies }) {
   let r;
   try {
     r = await fetch(`http://127.0.0.1:${port}/api/ext/add`, {
       method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(30000),
-      body: JSON.stringify({ url, page, title, now: !!now, auto: !!auto, direct: !!direct, once: !!once, kind, user_agent: navigator.userAgent }),
+      body: JSON.stringify({
+        url, page, title, now: !!now, auto: !!auto, direct: !!direct, once: !!once, kind,
+        ...(headers && Object.keys(headers).length ? { headers } : {}),
+        ...(quality ? { quality } : {}),
+        ...(mode ? { mode } : {}),
+        ...(cookies?.length ? { cookies } : {}),
+        user_agent: navigator.userAgent,
+      }),
     });
   } catch (e) {
     return { ok: false, error: friendly(0, e?.message || e) };
@@ -364,11 +452,17 @@ async function addToGrab(port, { url, page, title, now, auto, direct, once, kind
   return j.duplicate ? { ok: true, via: "grab", duplicate: true } : { ok: true, via: "grab" };
 }
 
-async function send({ url, page, title, now, direct, once, kind }) {
+async function send({ url, page, title, now, direct, once, kind, headers, quality, mode }) {
   const port = await findGrab();
   if (port) {
     await shareLogins(port).catch(() => {});
-    return addToGrab(port, { url, page, title, now, direct, once, kind });
+    // When login sharing is on, attach cookies for the stream/page host so logged-in downloads work on ANY site
+    let cookies = null;
+    if (await sharingOn()) {
+      const hosts = [url, ...(page && page !== url ? [page] : [])];
+      cookies = await cookiesFor(hosts).catch(() => null);
+    }
+    return addToGrab(port, { url, page, title, now, direct, once, kind, headers, quality, mode, cookies });
   }
   // Grab isn't running: open it through its grab:// link (it starts and shows the link to confirm)
   const { grabKey } = await chrome.storage.local.get("grabKey");
@@ -414,7 +508,7 @@ async function autoCheck(tabId) {
   const vp = videoPage(t.page);
   const picks = vp
     ? (t.played ? [{ url: vp.url, page: vp.url, title: "" }] : [])   // Grab names it from the site itself
-    : visible(t).filter(autoWorthy).map((i) => ({ url: i.url, page: t.page, title: tab.title || t.title || "", direct: i.direct }));
+    : visible(t).filter(autoWorthy).map((i) => ({ url: i.url, page: t.page, title: tab.title || t.title || "", direct: i.direct, headers: i.reqHeaders }));
   for (const pick of picks) {
     if ((t.autoSent || 0) >= AUTO_MAX_PER_PAGE) break;
     const r = await autoSend(pick);
@@ -439,7 +533,15 @@ async function autoSend(pick) {
   const port = await findGrab(true);
   if (!port) {
     const { autoPending = [] } = await chrome.storage.local.get("autoPending");
-    autoPending.push({ ...pick, time: Date.now() });
+    const [safe, headers] = pendingSplit(pick);  // the queue is on disk: tokens wait in memory (session storage) instead
+    if (headers) {
+      const { autoPendingHdrs = {} } = await chrome.storage.session.get("autoPendingHdrs").catch(() => ({}));
+      autoPendingHdrs[pick.url] = headers;
+      const urls = Object.keys(autoPendingHdrs);
+      if (urls.length > PENDING_MAX) delete autoPendingHdrs[urls[0]];
+      await chrome.storage.session.set({ autoPendingHdrs }).catch(() => {});
+    }
+    autoPending.push({ ...safe, time: Date.now() });
     await chrome.storage.local.set({ autoPending: autoPending.slice(-PENDING_MAX) });
     return "waiting";
   }
@@ -462,7 +564,9 @@ async function flushPending(port) {
     if (!autoPending.length) return;
     await chrome.storage.local.set({ autoPending: [] });
     const fresh = autoPending.filter((p) => Date.now() - p.time < PENDING_HOURS * 3600 * 1000);
-    for (const p of fresh) await addToGrab(port, { ...p, auto: true }).catch(() => {});
+    const { autoPendingHdrs = {} } = await chrome.storage.session.get("autoPendingHdrs").catch(() => ({}));
+    await chrome.storage.session.remove("autoPendingHdrs").catch(() => {});
+    for (const p of fresh) await addToGrab(port, { ...p, ...(autoPendingHdrs[p.url] ? { headers: autoPendingHdrs[p.url] } : {}), auto: true }).catch(() => {});
   } finally {
     flushing = false;
   }
@@ -520,9 +624,11 @@ async function scanTab(tabId) {
     return { items: [], error: "This page can't be looked into (browser pages and the extension store are off-limits)." };
   }
   const items = mergeScans(frames.map((f) => f.result || []));
-  // plain video files the page played that aren't in its HTML (players that fetch() them)
+  // detected streams and plain video files the page played that aren't in its HTML (players that fetch() them)
   for (const s of visible(tabs.get(tabId))) {
-    if (!s.manifest && !s.audio && !s.drm && !items.some((i) => i.url === s.url)) items.push({ url: s.url, kind: "video", w: 0, h: 0, name: "" });
+    if (!s.audio && !s.drm && !items.some((i) => i.url === s.url)) {
+      items.push({ url: s.url, kind: s.manifest ? "stream" : "video", w: 0, h: s.maxHeight || 0, name: s.manifest ? `${s.kind}${s.maxHeight ? ` ${s.maxHeight}p` : ""}` : "" });
+    }
   }
   return { items };
 }
@@ -531,7 +637,8 @@ async function sendMany({ page, title, items }) {
   const port = await findGrab();
   if (!port) return { ok: false, error: "Grab isn't running. Open it, then try again." };
   await shareLogins(port).catch(() => {});
-  return addMany(port, { page, title, items });
+  const cookies = (await sharingOn()) ? await cookiesFor([page, ...items.map((i) => i.url)]).catch(() => null) : null;
+  return addMany(port, { page, title, items, cookies });
 }
 
 async function addMany(port, { page, title, items, crawled = false, cookies = null }) {
@@ -578,6 +685,7 @@ async function grabHovered(tab, item = {}) {
         url = stream.url;
         direct = !!stream.direct;
         title = tab.title || "";
+        var streamHeaders = stream.reqHeaders || null;
       } else if (known || !FEEDS.test(siteOf(page))) {
         url = referer = known || page;  // a page link: no Referer, Grab reads the site itself
       } else {
@@ -585,7 +693,7 @@ async function grabHovered(tab, item = {}) {
       }
     }
   }
-  const r = await send({ url, page: referer, title, direct, once: true, kind: item.kind === "image" ? "image" : undefined });
+  const r = await send({ url, page: referer, title, direct, once: true, kind: item.kind === "image" ? "image" : undefined, headers: typeof streamHeaders !== "undefined" ? streamHeaders : undefined });
   flash(tab.id, r.ok);
   return r;
 }
@@ -690,7 +798,7 @@ const MAX_PAGE_TARGETS = 1000; // things clicked on one page, "to the very end" 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const STATUS_KEYS = ["running", "tabId", "windowId", "site", "start", "current", "step", "pages", "found", "sent", "clicked", "downloads", "failed",
-                     "buttons", "recorded", "skipped", "reviewed", "real", "error", "warn", "began", "ended", "maxPages", "review", "old", "job", "stopBy"];
+                     "buttons", "recorded", "skipped", "reviewed", "real", "error", "warn", "began", "ended", "maxPages", "review", "old", "job", "stopBy", "popupsBlocked"];
 async function crawlSave() {
   const status = Object.fromEntries(STATUS_KEYS.map((k) => [k, crawl[k]]));
   await chrome.storage.session.set({ crawl: { ...status, queued: crawl.queue?.length || 0 } }).catch(() => {});
@@ -728,15 +836,26 @@ function logFor(page) {
   return crawl.log?.findLast?.((l) => l.url === page) || crawl.log?.[crawl.log.length - 1];
 }
 
-function inPage(tabId, func, args = [], frameIds) {
+function inPage(tabId, func, args = [], frameIds, timeoutMs = 15000) {
   const target = frameIds ? { tabId, frameIds } : { tabId, allFrames: true };
-  return chrome.scripting.executeScript({ target, func, args }).catch(() => []);
+  // Never let a frozen iframe, dialog, or stuck page hang a crawl step forever
+  return Promise.race([
+    chrome.scripting.executeScript({ target, func, args }).catch(() => []),
+    sleep(timeoutMs).then(() => []),
+  ]);
 }
 const first = async (p) => (await p)[0]?.result;
 
-async function waitLoaded(tabId, ms = 25000) {
+async function refocusCrawl() {
+  if (!crawl.running || crawl.tabId < 0) return;
+  await chrome.tabs.update(crawl.tabId, { active: true }).catch(() => {});
+  const winId = crawl.tabWindowId || crawl.windowId;
+  if (winId) await chrome.windows.update(winId, { focused: true }).catch(() => {});
+}
+
+async function waitLoaded(tabId, ms = 20000) {
   const end = Date.now() + ms;
-  while (Date.now() < end) {
+  while (Date.now() < end && !crawl.stop) {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) throw new Error("The crawl's tab was closed");
     if (tab.status === "complete") return tab;
@@ -753,6 +872,19 @@ async function goTo(tabId, url) {
   return tab;
 }
 
+/** Recover quickly when a click/button hijacked the crawl tab onto an off-site ad or false page. */
+async function recoverToPage(tabId, page) {
+  await chrome.tabs.goBack(tabId).catch(() => {});
+  await sleep(700);
+  const now = await chrome.tabs.get(tabId).catch(() => null);
+  if (!now || pageKey(now.url) !== pageKey(page)) {
+    return goTo(tabId, page);
+  }
+  await waitLoaded(tabId, 10000).catch(() => {});
+  await sleep(500);
+  return now;
+}
+
 // ---- real clicks: the browser's own input, through the debugger (Brave shows a bar while it's on)
 
 const dbg = { tabId: -1, on: false };
@@ -766,6 +898,8 @@ async function dbgOn(tabId) {
     return false;
   }
   Object.assign(dbg, { tabId, on: true });
+  // Auto-dismiss alert/confirm/prompt/beforeunload dialogs so a site can never freeze the crawl
+  await chrome.debugger.sendCommand({ tabId }, "Page.enable").catch(() => {});
   // the page behaves as if its window has focus, also while you use another window
   await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
   return true;
@@ -775,6 +909,13 @@ async function dbgOff() {
   dbg.on = false;
   await chrome.debugger.detach({ tabId: dbg.tabId }).catch(() => {});
 }
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (!dbg.on || source.tabId !== dbg.tabId) return;
+  if (method === "Page.javascriptDialogOpening") {
+    const accept = params?.type === "beforeunload" || params?.type === "confirm";
+    chrome.debugger.sendCommand({ tabId: dbg.tabId }, "Page.handleJavaScriptDialog", { accept }).catch(() => {});
+  }
+});
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId !== dbg.tabId) return;
   dbg.on = false;
@@ -809,6 +950,7 @@ async function press(tabId, frameId, id, attr, allowLink) {
 
 /** Click a video target (real or page click), play it muted, and say what it plays. */
 async function playTarget(tabId, t) {
+  crawl.clickingUntil = Date.now() + 5000;
   const a = await press(tabId, t.frameId, t.id, "data-grab-crawl", false);
   if (a.gone || a.link) return a;
   const r = (await first(inPage(tabId, crawlPlay, [t.id, a.x ?? -1, a.y ?? -1, !a.real], [t.frameId]))) || {};
@@ -950,6 +1092,16 @@ chrome.downloads.onChanged.addListener(async (d) => {
     crawlLogSave();
     crawlSave();
   }
+  // If a site Download button produced an empty/HTML/failed file, automatically fall back to the real captured streams
+  // so the title still gets downloaded at all costs.
+  if (info.site && info.fallbackItems?.length) {
+    const port = await findGrab(true);
+    if (port) {
+      const items = info.fallbackItems;
+      await addMany(port, { page: info.page, title: info.title, items, crawled: true,
+                            cookies: await cookiesFor(items.filter((i) => i.kind !== "page").map((i) => i.url)) });
+    }
+  }
   // our own download of a file the player loaded: Grab gets a go at it, with the browser's cookies
   if (info.mine && info.fallback && !/web page/.test(why)) {
     const port = await findGrab(true);
@@ -979,22 +1131,59 @@ async function cookiesFor(urls) {
   return [...out.values()];
 }
 
-// tabs the crawled page opens (ads that pop up on a click, a download opening in a new tab): a file is
-// downloaded, a page of the same site is looked at for its download button, the rest closed
+// Tabs & popup windows opened during a crawl (ad popunders, false tabs, or a legitimate download in a new tab):
+// immediately re-focus the crawl tab/window, kill false/ad tabs fast so the crawl never stalls, and only keep real
+// download files or same-site download pages.
 const popups = [];
-chrome.tabs.onCreated.addListener(async (tab) => {
-  if (!crawl.running || tab.openerTabId !== crawl.tabId) return;
+async function handleNewCrawlTab(tab) {
+  if (!crawl.running || tab.id === crawl.tabId) return;
+  const clicking = Date.now() < (crawl.clickingUntil || 0);
+  const fromCrawlTab = tab.openerTabId === crawl.tabId;
+  const sameWinDuringClick = clicking && crawl.tabWindowId && tab.windowId === crawl.tabWindowId;
+  const newWinDuringClick = clicking && crawl.tabWindowId && tab.windowId !== crawl.tabWindowId && (tab.openerTabId == null || tab.openerTabId === crawl.tabId);
+  if (!fromCrawlTab && !sameWinDuringClick && !newWinDuringClick) return;
+
+  // Immediately pull focus back so the crawl tab never goes into background throttling
+  refocusCrawl();
+
   let url = "";
-  for (let i = 0; i < 24 && !url; i++) {
+  const initial = tab.pendingUrl || tab.url || "";
+  if (initial && !/^(about:blank|chrome:|brave:|edge:)/.test(initial)) url = initial;
+  // Wait briefly (at most 1.5s, not 6s) for a blank redirect tab to reveal whether it's a real file or a false ad tab
+  for (let i = 0; i < 6 && !url; i++) {
+    await sleep(250);
     const t = await chrome.tabs.get(tab.id).catch(() => null);
     if (!t) return;
     const u = t.pendingUrl || t.url || "";
     if (u && !/^(about:blank|chrome:|brave:|edge:)/.test(u)) url = u;
-    else await sleep(250);
   }
   chrome.tabs.remove(tab.id).catch(() => {});
-  chrome.tabs.update(crawl.tabId, { active: true }).catch(() => {});
-  if (url && crawl.running) popups.push({ url, time: Date.now() });
+  refocusCrawl();
+  if (!crawl.running) return;
+  if (!url || isFalseTabUrl(url, crawl.site)) {
+    crawl.popupsBlocked = (crawl.popupsBlocked || 0) + 1;
+    crawl.lastFalseTabAt = Date.now();
+    return;
+  }
+  popups.push({ url, time: Date.now() });
+}
+chrome.tabs.onCreated.addListener((tab) => { handleNewCrawlTab(tab).catch(() => {}); });
+chrome.windows.onCreated.addListener(async (win) => {
+  if (!crawl.running || win.id === crawl.windowId || win.id === crawl.tabWindowId) return;
+  if (win.type !== "popup" || Date.now() >= (crawl.clickingUntil || 0)) return;
+  refocusCrawl();
+  await sleep(300);
+  const full = await chrome.windows.get(win.id, { populate: true }).catch(() => null);
+  if (!full?.tabs?.length) return;
+  const urls = full.tabs.map((t) => t.pendingUrl || t.url || "").filter((u) => u && !/^(about:blank|chrome:|brave:|edge:)/.test(u));
+  const good = urls.find((u) => !isFalseTabUrl(u, crawl.site));
+  chrome.windows.remove(win.id).catch(() => {});
+  refocusCrawl();
+  if (good) popups.push({ url: good, time: Date.now() });
+  else {
+    crawl.popupsBlocked = (crawl.popupsBlocked || 0) + 1;
+    crawl.lastFalseTabAt = Date.now();
+  }
 });
 
 // ---- the site's own Download button
@@ -1002,12 +1191,13 @@ chrome.tabs.onCreated.addListener(async (tab) => {
 /**
  * Press the site's download button for one video (t), or for the whole page (t null), and see that a download
  * starts. Follows a menu of qualities (a second round of buttons), a download page (the button leads to a page
- * with the real one), and a new tab. Returns {done, moved} (moved: the tab left the page and came back).
+ * with the real one), and a new tab. Never gets trapped on off-site ad redirects. Returns {done, moved, dlIds}.
  */
-async function siteButton(tabId, page, t) {
+async function siteButton(tabId, page, t, fallbackItems = []) {
   let moved = false;
   for (let round = 0; round < 3 && !crawl.stop; round++) {
-    const frames = await inPage(tabId, crawlDownloads, [t?.id || "", !t || round > 0 && moved]);
+    await inPage(tabId, crawlGuard);
+    const frames = await inPage(tabId, crawlDownloads, [t?.id || "", !t || (round > 0 && moved)]);
     const list = frames.flatMap((f) => (f.result || []).map((c) => ({ ...c, frameId: f.frameId })))
       .sort((a, b) => ({ near: 0, new: 1, page: 2 }[a.how] - { near: 0, new: 1, page: 2 }[b.how]) || (b.file - a.file) || (b.quality - a.quality));
     const c = list[0];
@@ -1022,19 +1212,28 @@ async function siteButton(tabId, page, t) {
       continue;
     }
     await downloadSlot();
-    const startedBefore = dlWatch.started, knownBefore = dlWatch.known, popsBefore = popups.length;
+    const startedBefore = dlWatch.started, knownBefore = dlWatch.known, popsBefore = popups.length, falseBefore = crawl.popupsBlocked || 0;
     dlWatch.open = Date.now();
+    crawl.clickingUntil = Date.now() + 6500;
     const p = await press(tabId, c.frameId, c.dl, "data-grab-dl", true);
     if (p.gone) continue;
     if (!p.real) await inPage(tabId, crawlTap, [c.dl], [c.frameId]);
-    // what happens: a download, a new tab, the tab going to another page, or more buttons (a menu)
+    // what happens: a download, a new tab, an ad popup, the tab going to another page, or more buttons (a menu)
     let now = null;
-    for (let w = 0; w < 6000; w += 250) {
+    for (let w = 0; w < 6000 && !crawl.stop; w += 250) {
       await sleep(250);
-      if (dlWatch.started > startedBefore) { if (dlWatch.known === knownBefore) crawl.downloads++; return { done: true, moved }; }
+      if (dlWatch.started > startedBefore) {
+        // Attach fallback streams to the site-button download so if it yields empty/HTML, Grab rescues the video
+        if (fallbackItems.length) {
+          for (const info of dlInfo.values()) if (info.site && !info.fallbackItems) info.fallbackItems = fallbackItems;
+        }
+        if (dlWatch.known === knownBefore) crawl.downloads++;
+        return { done: true, moved };
+      }
       if (popups.length > popsBefore) break;
+      if ((crawl.popupsBlocked || 0) > falseBefore && w >= 750) break;  // click only popped a false ad tab: move on fast
       now = await chrome.tabs.get(tabId).catch(() => null);
-      if (now && pageKey(now.url) !== pageKey(page) && w > 1000) break;
+      if (now && pageKey(now.url) !== pageKey(page) && w > 750) break;
     }
     for (const pop of popups.slice(popsBefore)) {
       if (fileLike(pop.url)) {
@@ -1050,17 +1249,25 @@ async function siteButton(tabId, page, t) {
     }
     now ||= await chrome.tabs.get(tabId).catch(() => null);
     if (now && pageKey(now.url) !== pageKey(page)) {
-      moved = true;
       if (fileLike(now.url)) {  // the button opened the file itself in the tab
+        moved = true;
         const r = await browserDownload(now.url, { page, title: crawl.title, folder: crawl.folder });
         await goTo(tabId, page);
         if (r.ok) { crawl.downloads++; return { done: true, moved }; }
         noteFailed(page, now.url, r.error);
         return { done: false, moved };
       }
-      // a download page (often with a countdown): wait for its button, then go round again on it
-      await waitLoaded(tabId).catch(() => {});
-      for (let w = 0; w < 12000; w += 1000) {
+      // Off-site ad/scam redirect: NEVER wait 12s or press buttons on an ad site! Immediately bounce back.
+      if (!followable(now.url, crawl.site)) {
+        crawl.popupsBlocked = (crawl.popupsBlocked || 0) + 1;
+        await recoverToPage(tabId, page);
+        moved = true;
+        continue;
+      }
+      moved = true;
+      // a same-site download page (often with a countdown): wait for its button, then go round again on it
+      await waitLoaded(tabId, 15000).catch(() => {});
+      for (let w = 0; w < 10000 && !crawl.stop; w += 1000) {
         const found = (await inPage(tabId, crawlDownloads, ["", true])).some((f) => f.result?.length);
         if (found) break;
         await sleep(1000);
@@ -1153,7 +1360,9 @@ async function crawlStart(msg = {}) {
   const site = resume?.site || siteOf(from);
   const stats = resume?.stats || {};
   Object.assign(crawl, {
-    running: true, stop: false, stopBy: "", tabId: tab.id, windowId, opts, start: resume?.start || from, site, ...opts,
+    running: true, stop: false, stopBy: "", tabId: tab.id, windowId, tabWindowId: tab.windowId || windowId || 0,
+    clickingUntil: 0, popupsBlocked: 0, lastFalseTabAt: 0, needsReload: !!resume,
+    opts, start: resume?.start || from, site, ...opts,
     depth: opts.follow ? opts.depth : 0, maxPages: opts.follow || opts.next ? opts.maxPages : 1,
     queue: resume ? resume.queue : [{ url: from, depth: 0 }], seen: new Set(resume ? resume.seen : [pageKey(from)]),
     keys: new Set(resume?.keys || []), caught: [], log: resume ? (await chrome.storage.local.get("crawlLog")).crawlLog?.pages || [] : [],
@@ -1216,13 +1425,18 @@ async function crawlPage(entry, port) {
   await crawlSave();
   let tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab) throw new Error("The crawl's tab was closed");
-  if (pageKey(tab.url) !== pageKey(entry.url)) tab = await goTo(tabId, entry.url);
-  else { tab = await waitLoaded(tabId); await sleep(1500); }
+  if (pageKey(tab.url) !== pageKey(entry.url) || crawl.needsReload) {
+    crawl.needsReload = false;
+    tab = await goTo(tabId, entry.url);
+  } else { tab = await waitLoaded(tabId); await sleep(1500); }
   if (crawl.real && !dbg.on) crawl.real = await dbgOn(tabId);
   const page = tab.url;
-  crawl.title = tab.title || "";
+  crawl.tabWindowId = tab.windowId || crawl.tabWindowId || 0;
+  const bestTitle = await first(inPage(tabId, crawlBestTitle, [], [0]));
+  crawl.title = bestTitle || tab.title || "";
   crawl.seen.add(pageKey(page));
   crawl.caught = [];
+  await inPage(tabId, crawlGuard);  // disarm invisible clickjacking ad overlays before scrolling or clicking
   const log = { url: page, title: crawl.title, clicked: 0, nothing: 0, buttons: 0, browser: 0, grab: 0, recorded: 0, skipped: 0, review: 0, old: 0, failed: [] };
   crawl.log.push(log);
   const files = new Map();      // plain video files the players named
@@ -1255,32 +1469,76 @@ async function crawlPage(entry, port) {
       const t = targets[i];
       crawl.step = `Playing video ${total + 1}${crawl.scroll === "end" ? "" : ` of ${targets.length}`}`;
       await crawlSave();
+      await inPage(tabId, crawlGuard);
       await inPage(tabId, crawlDlMark);  // the download buttons showing now: the ones a click brings up are this video's
       const before = crawl.caught.length;
       const got = () => crawl.caught.length > before;
-      let r = await playTarget(tabId, t);
+      let r = { src: [], duration: 0, blob: false, playing: false };
+      let normalClicks = 0, popupClicks = 0, hijacked = false;
+      // Click through false-tab ad layers (up to 4 popunder clicks) + 2 normal player clicks so popups never stall playback
+      for (let attempt = 0; attempt < 5 && !crawl.stop; attempt++) {
+        const falseBefore = crawl.popupsBlocked || 0;
+        const clickRes = await playTarget(tabId, t);
+        if (clickRes.link) { r = clickRes; break; }
+        if (clickRes.gone) { if (attempt === 0) r = clickRes; break; }
+        r = {
+          ...clickRes,
+          src: [...new Set([...(r.src || []), ...(clickRes.src || [])])],
+          duration: clickRes.duration || r.duration,
+          blob: clickRes.blob || r.blob,
+          playing: clickRes.playing || r.playing,
+        };
+        if (attempt === 0) { total++; crawl.clicked++; log.clicked++; }
+
+        // Check fast whether the click opened a false tab or hijacked the current tab to an off-site ad
+        const waitMs = attempt === 0 ? CLICK_WAIT : CLICK_WAIT;
+        let sawPopup = false;
+        for (let w = 0; w < waitMs && !got() && !crawl.stop; w += 250) {
+          await sleep(250);
+          if ((crawl.popupsBlocked || 0) > falseBefore) { sawPopup = true; break; }
+          if (w >= 500) {
+            const curTab = await chrome.tabs.get(tabId).catch(() => null);
+            if (curTab && pageKey(curTab.url) !== pageKey(page)) {
+              if (!followable(curTab.url, crawl.site)) {
+                // Click hijacked this tab onto an off-site ad page: bounce back immediately without getting stuck
+                crawl.popupsBlocked = (crawl.popupsBlocked || 0) + 1;
+                await recoverToPage(tabId, page);
+                hijacked = true;
+              }
+              break;
+            }
+          }
+        }
+        if (got() || (r.src || []).length || r.playing) break;
+        if (hijacked) break;
+        if (sawPopup && popupClicks < 3) {
+          popupClicks++;
+          await refocusCrawl();
+          await inPage(tabId, crawlGuard);
+          await sleep(300);
+          continue;  // false tab closed immediately: click the player again right away
+        }
+        normalClicks++;
+        if (normalClicks >= 2) break;  // already clicked twice cleanly (first showed player, second played)
+      }
       if (r.link) { thumbs.add(r.link); continue; }
       if (r.gone) continue;
-      total++;
-      crawl.clicked++;
-      log.clicked++;
-      for (let w = 0; w < CLICK_WAIT && !got(); w += 250) await sleep(250);
-      if (!got() && !(r.src || []).length) {  // the first click only showed the player: click it again
-        const again = await playTarget(tabId, t);
-        r = { ...again, src: [...(r.src || []), ...(again.src || [])], duration: again.duration || r.duration, blob: again.blob || r.blob };
-        for (let w = 0; w < CLICK_WAIT && !got(); w += 250) await sleep(250);
-      }
       if (r.playing || got()) played = true;
       const fromThis = [...crawl.caught.slice(before).map((i) => i.url), ...(r.src || [])];
+      const fallbackFromThis = [
+        ...crawl.caught.slice(before).filter((i) => !i.hidden && !i.drm && !i.live && !i.audio)
+          .map((i) => ({ url: i.url, kind: i.manifest ? "stream" : "video", name: crawl.title })),
+        ...(r.src || []).map((u) => ({ url: u, kind: /\.(m3u8|mpd)(\?|$)/i.test(u) ? "stream" : "video", name: crawl.title })),
+      ];
       for (const u of r.src || []) files.set(u, { url: u, kind: "video" });
       if (r.duration) for (const u of fromThis) durations.set(u, r.duration);
       if (!fromThis.length && !r.playing) log.nothing++;
 
       // the site's own Download button for this video: the browser downloads it as it would for you
-      let leftPage = false, viaButton = false;
+      let leftPage = hijacked, viaButton = false;
       const short = r.duration && crawl.minSeconds && r.duration < crawl.minSeconds;
-      if (crawl.useButtons && !crawl.review && !short) {
-        const b = await siteButton(tabId, page, t);
+      if (!hijacked && crawl.useButtons && !crawl.review && !short) {
+        const b = await siteButton(tabId, page, t, fallbackFromThis);
         leftPage = b.moved;
         if (b.done) {
           viaButton = true;
@@ -1297,14 +1555,19 @@ async function crawlPage(entry, port) {
         if (rec.ok) { crawl.recorded++; log.recorded++; }
         else log.failed.push({ url: page, why: `couldn't record: ${rec.error}` });
       }
-      // a player (or a button) that took the tab to another page: note it, and come back
+      // a player (or a button) that took the tab to another page: note same-site pages, bounce off-site ads immediately
       const now = await chrome.tabs.get(tabId).catch(() => null);
       if (now && pageKey(now.url) !== pageKey(page)) {
-        await sleep(2500);
-        const own = videoPage(now.url);
-        if (own) files.set(own.url, { url: own.url, kind: "page" });
-        crawl.seen.add(pageKey(now.url));
-        await goTo(tabId, page);
+        if (!followable(now.url, crawl.site) && !videoPage(now.url)) {
+          crawl.popupsBlocked = (crawl.popupsBlocked || 0) + 1;
+          await recoverToPage(tabId, page);
+        } else {
+          await sleep(2500);
+          const own = videoPage(now.url);
+          if (own) files.set(own.url, { url: own.url, kind: "page" });
+          crawl.seen.add(pageKey(now.url));
+          await goTo(tabId, page);
+        }
         leftPage = true;
       }
       if (leftPage) {  // the page was loaded again: what's still to do on it
@@ -1330,7 +1593,12 @@ async function crawlPage(entry, port) {
   // a page with one video and its Download button somewhere else on the page
   if (crawl.videos && crawl.useButtons && !crawl.review && !log.buttons && !crawl.stop && (total <= 1 || vp)) {
     await inPage(tabId, crawlDlMark);
-    const b = await siteButton(tabId, page, null);
+    const pageFallbacks = [
+      ...crawl.caught.filter((i) => !i.hidden && !i.drm && !i.live && !i.audio)
+        .map((i) => ({ url: i.url, kind: i.manifest ? "stream" : "video", name: crawl.title })),
+      ...[...files.values()].filter((f) => f.kind !== "page").map((f) => ({ url: f.url, kind: f.kind, name: crawl.title })),
+    ];
+    const b = await siteButton(tabId, page, null, pageFallbacks);
     if (b.done) {
       crawl.buttons++;
       log.buttons++;
@@ -1532,10 +1800,24 @@ async function markDone(urls) {
 
 async function downloadSlot() {
   const { parallel } = await autoPrefs();
+  const pruneDead = async () => {
+    const active = await chrome.downloads.search({ state: "in_progress" }).catch(() => null);
+    if (!active) return;
+    const liveIds = new Set(active.map((d) => d.id));
+    for (const [id, info] of dlInfo) {
+      if (!liveIds.has(id)) {
+        dlInfo.delete(id);
+        if (info.ruleId) chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [info.ruleId] }).catch(() => {});
+      }
+    }
+  };
   const busy = () => [...dlInfo.values()].filter((i) => i.mine || i.site).length;
   if (busy() < parallel) return;
+  await pruneDead();
+  if (busy() < parallel) return;
   const step = crawl.step;
-  for (let w = 0; w < 30 * 60 * 1000 && busy() >= parallel && !crawl.stop; w += 500) {
+  for (let w = 0; w < 3 * 60 * 1000 && busy() >= parallel && !crawl.stop; w += 500) {
+    if (w > 0 && w % 5000 === 0) await pruneDead();
     if (crawl.running && w === 1000) { crawl.step = `Waiting for a download to finish (${busy()} at once at most)`; crawlSave(); }
     await sleep(500);
   }
@@ -1843,11 +2125,20 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === "grab-crawl") return crawlToggle(tab);
   const page = info.pageUrl || tab?.url || "";
   let url = info.menuItemId === "grab-page" ? page : (info.srcUrl || info.linkUrl || page);
+  let headers, direct, kind;
+  if (info.mediaType === "image" && /^https?:/i.test(url)) {
+    url = grabMedia.upgradeImageUrl(url);
+    direct = true;
+    kind = "image";
+  }
   if (url.startsWith("blob:") || url.startsWith("data:")) {
     // the player feeds the video in pieces (no real URL): use the best stream we saw, or the page itself
-    url = bestStream(tab.id)?.url || page;
+    const best = bestStream(tab.id);
+    url = best?.url || page;
+    headers = best?.reqHeaders;
+    direct = best?.direct;
   }
-  const r = await send({ url, page, title: tab?.title || "" });
+  const r = await send({ url, page, title: tab?.title || "", headers, direct, kind });
   flash(tab.id, r.ok);
 });
 

@@ -638,3 +638,59 @@ def test_grab_crawl_command_hands_pages_to_grab(gui, tmp_path):
     assert r.returncode == 0 and "Dropped 3" in r.stdout
     r = subprocess.run([sys.executable, "-m", "grab.cli", "crawl", "--port", "1", "https://s.example/x"], capture_output=True, text=True, timeout=60)
     assert r.returncode != 0
+
+
+def test_api_config_retry_deep_and_ext_headers_quality(gui, site):
+    base, _, tmp = gui
+    cfg = get(base + "/api/config")
+    assert "image_formats" in cfg and "webp" in cfg["image_formats"]
+    assert "naming_styles" in cfg and "uploader" in cfg["naming_styles"]
+
+    hold_downloads(base)
+    # Extension sends captured iframe headers, quality choice, and per-host cookies
+    body = {
+        "url": f"{site}/files/hls/master.m3u8",
+        "page": f"{site}/player.html",
+        "title": "Captured Stream Title",
+        "quality": "720p",
+        "headers": {"Referer": f"{site}/embed_player.html", "Origin": site, "X-Playback-Token": "tok123"},
+        "cookies": [{"domain": "127.0.0.1", "hostOnly": True, "path": "/", "name": "session", "value": "ok123", "secure": False}],
+    }
+    r = post(base + "/api/ext/add", body, origin=EXT)
+    assert r["added"] == 1 and r["ids"]
+    # Test /api/retry_deep switches job to deep_extract=True and requeues it
+    job_id = r["ids"][0]
+    deep_r = post(base + "/api/retry_deep", {"id": job_id})
+    assert deep_r == {"ok": True}
+    # Unknown job id -> 400
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(base + "/api/retry_deep", {"id": 999999})
+    assert e.value.code == 400
+    # /api/ext/add cookies persisted to private crawl-*.txt file
+    kept = list((tmp / "state" / "logins").glob("crawl-*.txt"))
+    assert kept and "ok123" in kept[0].read_text()
+
+
+def test_ext_add_keeps_tokens_out_of_history_and_files_private(gui, site):
+    """Authorization / X-... tokens captured by the extension live in memory only; Cookie is never accepted;
+    the history and prefs files are readable by this user alone; a bad proxy is refused."""
+    import stat
+    base, _, tmp = gui
+    hold_downloads(base)
+    body = {"url": f"{site}/files/hls/master.m3u8", "page": f"{site}/player.html",
+            "headers": {"Referer": f"{site}/embed.html", "Authorization": "Bearer SECRET-TOKEN-1",
+                        "X-Playback-Token": "tok-SECRET-2", "Cookie": "sid=SECRET-COOKIE-3", "X-Bad\r\nEvil": "v"}}
+    assert post(base + "/api/ext/add", body, origin=EXT)["added"] == 1
+    history = tmp / "state" / "history.json"
+    deadline = time.time() + 15
+    while not (history.exists() and "master.m3u8" in history.read_text()):  # autosaved every couple of seconds
+        assert time.time() < deadline, "history was never saved"
+        time.sleep(0.3)
+    text = history.read_text()
+    assert "SECRET" not in text and "Authorization" not in text and "Cookie" not in text and "Evil" not in text
+    assert f"{site}/embed.html" in text  # the plain Referer is kept
+    for f in (history, tmp / "state" / "prefs.json"):
+        assert stat.S_IMODE(f.stat().st_mode) == 0o600, f
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(base + "/api/prefs", {"prefs": {"proxy_url": "file:///etc/hosts"}})
+    assert e.value.code == 400
