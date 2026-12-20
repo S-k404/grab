@@ -197,7 +197,12 @@ Every option:
 | `--original` | keep AV1/VP9 instead of converting to compatible H.264/HEVC |
 | `--no-sponsorblock` | don't cut YouTube sponsor segments |
 | `-c, --cookies BROWSER`, `--cookies-file FILE` | use a browser's logins, or a Netscape `cookies.txt` |
-| `-r, --referer URL`, `-H, --header "Name: value"` | send a Referer or extra headers (repeatable) |
+| `-r, --referer URL`, `-H, --header "Name: value"` | send a Referer or extra headers (repeatable). `Authorization`, `Cookie` and `X-…` headers go **only to the host of the link you gave** (never to another host a playlist or redirect points at) and are never saved in the history |
+| `--image-format original\|png\|jpg\|webp` | convert downloaded WebP/AVIF/HEIC pictures (animated ones are left alone) |
+| `--no-upgrade-images` | keep the link's own picture instead of fetching the full-size original behind a CDN thumbnail (the original is tried first, with a fallback to the thumbnail) |
+| `--naming default\|uploader\|date\|clean` | file names: `Title [id]` (default), `Uploader - Title [id]`, `Date - Title [id]`, or `Title` only |
+| `--proxy URL` | send everything through an `http://`, `https://`, `socks4://` or `socks5://` proxy (a malformed address is an error, never a quiet direct connection). A proxy you set also wins over the speed governor's own local proxy |
+| `--deep` | skip the quick extractors and open the page in a headless browser to catch streams and images the page loads itself |
 | `--fragments N`, `--conns N` | HLS/DASH fragments in parallel (default 8), aria2c connections per file (default 16) |
 | `--no-aria2`, `--aria2-streams` | don't use aria2c, or use it for plain-HTTP video streams too |
 | `--limit-rate`, `--total-limit`, `--window HH:MM-HH:MM` | a cap per download, a cap for all together, and a time window (see Schedule and speed limits) |
@@ -228,6 +233,8 @@ Encrypted streams (DRM) are recognised and refused with a clear message: Grab do
   - **Sponsor segments:** cut sponsor segments, self-promotion and "subscribe" reminders (SponsorBlock).
   - **Chapters and cover image:** keep chapters, and embed the thumbnail as cover art.
   - **Subtitles:** embed subtitles (English, or all languages).
+- **Images (1.5):** *More options → Images* converts WebP/AVIF/HEIC to PNG, JPG or WebP and, with **Full-size originals** on (default), swaps CDN thumbnail links (Substack, Discord, Wikia, WordPress-style `-300x200` names and more) for the original, falling back to the link you gave if the original isn't there. **File naming** picks `Title [id]`, `Uploader - Title [id]`, `Date - Title [id]` or `Title`.
+- **Deep browser extract and proxy (1.5):** a failed download has a **Browser extract** button, and Analyze offers **Deep scan** when it can't read a page: both open the page in a headless browser and take the streams and pictures it loads. *More options → Connection → Proxy* (or `--proxy`) routes Grab's traffic through an HTTP/SOCKS proxy.
 - **Polite mode** (Settings → Speed, on by default): Instagram, X, TikTok, Facebook, Reddit and Threads download **one at a time per site**, with a random 4–12 s gap and short pauses between requests, so a logged-in account isn't flagged for automated activity. Other sites still download in parallel.
 
 ## Whole profiles and the watch list
@@ -358,6 +365,12 @@ Point at any picture or video that is at least 200 px across, on any site, and a
 
 On Reddit, new and old, every post with something to download gets its own **Grab** button (old Reddit: a *grab* link under the title). It sends the post's link, so a video arrives with its sound and a gallery post with every picture. Text posts get none, and posts that load as you scroll get theirs too. Turn them off with *Grab buttons on Reddit posts* in the popup while on Reddit.
 
+### What the extension sends to Grab, and what Grab keeps
+
+The extension (1.8) passes the request headers the player used (`Referer`, `Origin`, and `Authorization` / `X-…` playback tokens) and, only if you turned on login sharing, the browser's cookies **for that link's hosts**. Grab sends tokens only to the host they were captured for, keeps them out of the history file, the log, "Copy details" and every command line, and cookies sit in `0600` files that are deleted after use (crawl cookie files after 2 days). When Grab isn't running, the extension's offline queue (on disk) holds the links only; the tokens wait in memory.
+
+Playlists a website serves are untrusted: Grab refuses an HLS/DASH playlist that names `file://` or any non-web address, and never downloads `file://` links.
+
 ## Schedule and speed limits
 
 Set these in **Settings → Schedule & speed**:
@@ -436,6 +449,7 @@ When a download fails, Grab reads the error and retries with a strategy that fit
 |---|---|
 | Rate limit (429), 403, timeouts, dropped connections | fewer connections (2 fragments, small chunks, slower requests) → another YouTube player (YouTube only) → switch between the built-in downloader and aria2c → simpler format |
 | Merge or format errors | simpler single-file format → another YouTube player |
+| Network errors on streams | also: IPv4 only → the ffmpeg stream downloader (HLS/DASH) → Safari TLS impersonation |
 | Direct files | 16 connections → 1 connection → plain HTTP |
 | Image galleries hitting rate limits | slower requests with pauses between them |
 | Login required, or page not found | no retries; you get a tip instead |
