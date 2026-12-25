@@ -16,6 +16,8 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
+import filecmp
+import hashlib
 import itertools
 import json
 import logging
@@ -1449,8 +1451,6 @@ def _download_item(
     cookie_file: str | None,
 ) -> None:
     """Download a single ExtractedItem via yt-dlp (including inline DASH MPD) or direct HTTP."""
-    import hashlib
-
     o = job.opts
     if item.archive_id and o.archive and not o.clip and _in_archive(o.out_dir, item.archive_id):
         job.status = "skipped"
@@ -1586,9 +1586,40 @@ def _refuse_pictures(job: Job):
             with path.open("rb") as fh:
                 kind = sniff_image_ext(fh.read(64))
             if kind and kind != "gif":
-                path.unlink()
+                if job.status != "skipped":   # (never one that was there before)
+                    path.unlink()
                 job.files.remove(f)
                 raise RuntimeError(THUMB_ONLY + _tip(THUMB_ONLY))
+
+
+_PICTURE_LINK = re.compile(r"([^/]+)\.(?:jpe?g|png|gif|webp|avif|bmp|tiff?|heic)$", re.I)
+_MEDIA_LINK = re.compile(r"([^/]+)\.(?:mp4|m4v|webm|mov|mkv|avi|flv|mp3|m4a|flac|ogg|opus|wav)$", re.I)
+
+
+def is_file_link(url: str) -> bool:
+    """Does this link name one picture, video or sound file (.../abc.jpeg)?"""
+    path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+    return bool(_PICTURE_LINK.search(path) or _MEDIA_LINK.search(path))
+
+
+def _only_the_linked(url: str, items: list) -> list:
+    """The link was for one file, but the site showed a page instead (the file was deleted, needs a login...). Of what is
+    on that page only that very file counts, never the avatars, icons and other posts around it."""
+    path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+    if _MEDIA_LINK.search(path):   # (a player page serves the video under any name)
+        return [it for it in items if it.kind != "image"]
+    if not (m := _PICTURE_LINK.search(path)):
+        return items
+    want = m[1].lower()
+
+    def same(it):
+        name = urllib.parse.unquote(urllib.parse.urlparse(it.url).path).rsplit("/", 1)[-1].lower().rsplit(".", 1)[0]
+        return name == want or (min(len(name), len(want)) >= 5 and (name in want or want in name))
+    if found := [it for it in items if same(it)]:
+        return found
+    # an image host's page with just that picture, under another name
+    home = lambda u: ".".join(site_key(u).split(".")[-2:])  # noqa: E731
+    return items if len(items) == 1 and home(items[0].url) == home(url) and not polite_group(url) else []
 
 
 def _download_extracted(job: Job, mgr: Manager | None, res: ExtractionResult) -> None:
@@ -1600,6 +1631,11 @@ def _download_extracted(job: Job, mgr: Manager | None, res: ExtractionResult) ->
         job.title = res.title
 
     items = list(res.items)
+    if res.site != "Threads" and is_file_link(job.url):
+        items = _only_the_linked(job.url, items)
+        if not items:
+            raise RuntimeError("This link is for one file, but the site only showed a page without it, so nothing was saved. "
+                               "The file was probably deleted, or it is private.")
     if res.site != "Threads" and len(items) > 1:
         items = _pick(items, o.items or (f"1-{o.scan}" if o.scan else ""))
         if not items:
@@ -1613,6 +1649,7 @@ def _download_extracted(job: Job, mgr: Manager | None, res: ExtractionResult) ->
             o,
             items="",
             subfolder=sub,
+            deep_extract=False,   # these are the files themselves: no browser for each of them
             referer=o.referer or job.url,
             cookies_file=page_cookie or o.cookies_file,
             headers=child_headers(o.headers, job.url, urls),
@@ -1644,7 +1681,7 @@ def _download_extracted(job: Job, mgr: Manager | None, res: ExtractionResult) ->
         job.files = all_files
         if res.title:
             job.title = res.title
-        job.status = "skipped" if skipped_all and not all_files else "done"
+        job.status = "skipped" if skipped_all else "done"
         job.stage = "already downloaded" if job.status == "skipped" else ""
         job.progress = 100.0
         _image_thumb(job)
@@ -1666,6 +1703,17 @@ def run_job(job: Job, mgr: Manager):
         job.note(f"[grab] stripped CDN byte-range query -> {unranged}")
         job.url = unranged
 
+    if o.deep_extract and is_file_link(job.url) and o.mode in ("auto", "images", "video") and not o.clip:
+        try:   # the file itself first: some sites show a browser a page around it instead
+            run_direct(job, mgr)
+            if o.mode == "video" or is_video_link(job.url):
+                _refuse_pictures(job)
+            return
+        except DownloadCancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            job.note(f"[grab] the file itself: {_clean_err(e)} -> opening it in a browser")
+            job.files, job.progress = [], None
     if o.deep_extract:
         job.tool = "grab"
         job.stage = "deep browser extraction"
@@ -2721,6 +2769,64 @@ class _ManifestRedirect(Exception):
         self.kind = kind
 
 
+# Direct files are downloaded into a hidden folder of their own link and only then moved next to the others: two links
+# whose files are called the same can't write into each other, and nothing that is there already is overwritten.
+PARTS = ".grab-part"
+_fetching: dict[str, threading.Lock] = {}
+_files_lock = threading.Lock()
+
+
+def keep_file(src: Path, dest: Path, copy: bool = False) -> tuple[Path, bool]:
+    """src into the folder dest under its own name, or "name (2)": (where it is, was that same file there already)."""
+    with _files_lock:
+        dest.mkdir(parents=True, exist_ok=True)
+        target, n = dest / src.name, 2
+        while target.exists():
+            if target.is_file() and not Path(f"{target}.aria2").exists() and filecmp.cmp(target, src, shallow=False):
+                if not copy:
+                    src.unlink()
+                return target, True
+            target, n = dest / f"{src.stem} ({n}){src.suffix}", n + 1
+        if copy:
+            half = target.with_name(f".{target.name}.part")
+            try:
+                shutil.copyfile(src, half)
+                os.replace(half, target)
+            finally:
+                half.unlink(missing_ok=True)
+        else:
+            os.replace(src, target)
+    return target, False
+
+
+def _fetched() -> dict:
+    """{a link and its folder: the file it gave last time, with its size and time}."""
+    try:
+        data = json.loads((state_dir() / "fetched.json").read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _fetched_before(key: str) -> Path | None:
+    """The file this link gave last time, if it is still exactly that file."""
+    try:
+        path, size, mtime = _fetched()[key]
+        st = os.stat(path)
+        return Path(path) if (st.st_size, st.st_mtime_ns) == (size, mtime) else None
+    except (KeyError, OSError, TypeError, ValueError):
+        return None
+
+
+def _remember_fetched(key: str, path: Path):
+    with _files_lock:
+        data = _fetched()
+        data.pop(key, None)
+        st = path.stat()
+        data[key] = [str(path.resolve()), st.st_size, st.st_mtime_ns]
+        write_private(state_dir() / "fetched.json", json.dumps(dict(list(data.items())[-5000:])))
+
+
 def run_direct(
     job: Job,
     mgr: Manager | None = None,
@@ -2733,6 +2839,72 @@ def run_direct(
     fallback_url: str = "",
 ):
     o = job.opts
+    out = Path(target_dir(o, job.url, dest_site))
+    if o.subfolder and o.folders != "none":  # e.g. everything from one page goes in a folder named after it
+        out = out / sanitize_filename(o.subfolder)
+    out.mkdir(parents=True, exist_ok=True)
+    # (a different name or picture format asked for is a different file)
+    key = hashlib.sha1(f"{out.resolve()}\n{target_url or job.url}\n{o.filename}\n{o.image_format}".encode()).hexdigest()[:20]
+    with _files_lock:
+        turn = _fetching.setdefault(key, threading.Lock())
+    while not turn.acquire(timeout=0.3):   # the same link is being downloaded right now
+        job.stage = "waiting for the same link"
+        if job.cancel_event.is_set():
+            raise DownloadCancelled()
+    part = out / PARTS / key
+    try:
+        if o.archive and (had := _fetched_before(key)):
+            job.title = job.title or title_override or o.title or had.name
+            job.files.append(str(had))
+            job.status, job.stage, job.progress = "skipped", "already downloaded", 100.0
+            _image_thumb(job)
+            return
+        with _files_lock:   # (not while another link's download is removing the empty .grab-part)
+            part.mkdir(parents=True, exist_ok=True)
+        for f in part.iterdir():   # a finished file left by an interrupted try: fetched again, whole
+            if f.suffix not in (".aria2", ".part") and not Path(f"{f}.aria2").exists():
+                f.unlink()
+        _fetch_direct(job, mgr, part, target_url=target_url, extra_cookie_file=extra_cookie_file,
+                      extra_headers=extra_headers, dest_site=dest_site, title_override=title_override,
+                      fallback_url=fallback_url)
+        _move_out(job, part, out, key if mgr is None or mgr.keep_history else "")
+    finally:
+        with _files_lock:
+            for d in (part, part.parent):   # (an unfinished download stays in there for Retry)
+                with contextlib.suppress(OSError):
+                    d.rmdir()
+        turn.release()
+
+
+def _move_out(job: Job, part: Path, out: Path, key: str):
+    mine = [i for i, f in enumerate(job.files) if Path(f).parent.resolve() == part.resolve() and Path(f).is_file()]
+    same = []
+    for i in mine:
+        old = job.files[i]
+        target, there = keep_file(Path(old), out)
+        job.files[i] = str(target)
+        if job.thumbnail == old:
+            job.thumbnail = str(target)
+        same.append(there)
+        if key:   # ("": you don't want a history on disk)
+            _remember_fetched(key, target)
+    if same and all(same):
+        job.status, job.stage = "skipped", "already downloaded"
+
+
+def _fetch_direct(
+    job: Job,
+    mgr: Manager | None,
+    out: Path,
+    *,
+    target_url: str | None,
+    extra_cookie_file: str | None,
+    extra_headers: dict | None,
+    dest_site: str | None,
+    title_override: str | None,
+    fallback_url: str,
+):
+    o = job.opts
     raw_target = target_url or resolve_file_host(job.url) or job.url
     effective_url = raw_target
     fb_url = fallback_url
@@ -2742,10 +2914,6 @@ def run_direct(
             effective_url = upgraded
             fb_url = raw_target
     site = site_key(job.url)
-    out = Path(target_dir(o, job.url, dest_site))
-    if o.subfolder and o.folders != "none":  # e.g. everything from one page goes in a folder named after it
-        out = out / sanitize_filename(o.subfolder)
-    out.mkdir(parents=True, exist_ok=True)
     job.tool = "aria2c" if (o.aria2 and ARIA2C) else "http"
     job.stage = "downloading"
     if title_override and not job.title:
@@ -2889,7 +3057,7 @@ def _direct_aria2(
         hdrs.update(plain_headers(extra_headers))
     n = str(conns)
     job.stage = f"downloading ({conns} connection{'s' if conns > 1 else ''})"
-    cmd = [ARIA2C, f"-x{n}", f"-s{n}", "-k1M", "-c", "--file-allocation=none", "--summary-interval=1",
+    cmd = [ARIA2C, f"-x{n}", f"-s{n}", "-k1M", "--file-allocation=none", "--summary-interval=1",
            "--console-log-level=notice", "--show-console-readout=true", "--auto-file-renaming=false",
            "--allow-overwrite=false", "--content-disposition-default-utf8=true", "-d", str(out)]
     for k, v in hdrs.items():

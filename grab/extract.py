@@ -45,12 +45,12 @@ _AD_HOSTS_RE = re.compile(
     r"(^|\.)(doubleclick\.net|googlesyndication\.com|imasdk\.googleapis\.com|adnxs\.com|moatads\.com|"
     r"spotxchange\.com|springserve\.com|innovid\.com|teads\.tv|2mdn\.net|taboola\.com|outbrain\.com|"
     r"amazon-adsystem\.com|popads\.net|popcash\.net|propellerads\.com|exoclick\.com|juicyads\.com|"
-    r"trafficjunky\.net|hilltopads\.net|adsterra\.com|clickadu\.com|tsyndicate\.com|realsrv\.com)$",
+    r"rlcdn\.com|trafficjunky\.net|hilltopads\.net|adsterra\.com|clickadu\.com|tsyndicate\.com|realsrv\.com)$",
     re.IGNORECASE,
 )
 _AD_PATH_RE = re.compile(r"(/vast\b|/vmap\b|preroll|midroll|postroll|/ads/|storyboard|trickplay|\.bif(\?|$))", re.IGNORECASE)
 _PREVIEW_HINT_RE = re.compile(r"(?:^|[/._-])(preview|teaser|trailer|hover|sample|thumb|thumbnail|poster|promo|intro|bumper)(?:[/._-]|$|\d)", re.IGNORECASE)
-_ICON_IMG_RE = re.compile(r"(?:^|[/._-])(favicon|sprite|spacer|blank|pixel|1x1|transparent|tracking|beacon|emoji|twemoji|badge|loader|spinner)(?:[/._-]|$|\d)", re.IGNORECASE)
+_ICON_IMG_RE = re.compile(r"(?:^|[/._-])(favicon|avatar_default|default_avatar|sprite|spacer|blank|pixel|1x1|transparent|tracking|beacon|emoji|twemoji|badge|loader|spinner)(?:[/._-]|$|\d)", re.IGNORECASE)
 _BAD_TITLE_RE = re.compile(r"^(?:just a moment\.{0,3}|attention required!?|please wait\.{0,3}|loading\.{0,3}|redirecting\.{0,3}|embed|player|video player|watch|untitled|home|index)$", re.IGNORECASE)
 
 _MEDIA_URL_RE = re.compile(
@@ -213,6 +213,8 @@ _NOT_VIDEO_EXTS = _PAGE_ASSET_EXTS | _IMAGE_EXTS | {
 def _is_page_asset(url: str) -> bool:
     """A page's own scripts, styles and fonts, and Meta's static bundle (/rsrc.php/: UI sounds and animations).
     Never the media itself, however a player config names them."""
+    if re.search(r"(^|\.)redditstatic\.com$", urllib.parse.urlsplit(url).hostname or "", re.I):   # Reddit's own avatars and icons
+        return True
     return _ext_of(url) in _PAGE_ASSET_EXTS or "/rsrc.php/" in urllib.parse.urlsplit(url).path
 
 

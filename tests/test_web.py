@@ -185,8 +185,8 @@ def test_auto_download_skips_what_grab_already_has(gui, site):
     assert post(base + "/api/ext/add", {"url": url, "page": url, "auto": True}, origin=ext)["added"] == 1
     again = post(base + "/api/ext/add", {"url": url, "page": url, "auto": True}, origin=ext)
     assert again["added"] == 0 and again["duplicate"]
-    assert post(base + "/api/ext/add", {"url": url, "page": url}, origin=ext)["added"] == 1  # a click always downloads
-    assert [j["status"] for j in wait_jobs(base)] == ["done", "done"]
+    assert post(base + "/api/ext/add", {"url": url, "page": url}, origin=ext)["added"] == 1  # a click is always taken
+    assert sorted(j["status"] for j in wait_jobs(base)) == ["done", "skipped"]   # the same file isn't kept twice
 
 
 def _no_redirect(url, headers=None):

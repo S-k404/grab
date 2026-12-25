@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import threading
 import time
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -346,6 +350,56 @@ def test_bot_check_goes_straight_to_login_fix():
     assert core.ladder(core.classify(msg), job, []) == [] and core.needs_login(msg)
 
 
+# ---------------------------------------------------------------- a link to one file, and a page instead of it
+
+def _page(*urls):
+    return core.ExtractionResult(url="x", items=[core.ExtractedItem(url=u, kind=k) for u, k in urls])
+
+
+JUNK = [("https://www.redditstatic.com/avatars/avatar_default_2.png", "image"), ("https://id.rlcdn.com/472486.gif", "image"),
+        ("https://i.redd.it/someone_elses.jpeg", "image")]
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_a_missing_picture_never_becomes_the_pages_avatars(site, out, monkeypatch, deep):
+    monkeypatch.setattr(core, "extract_media", lambda *a, **k: _page(*JUNK))
+    mgr = Manager(1)
+    jobs = run([f"{site}/no/such/ky0b4.jpeg"], out, mgr=mgr, deep_extract=deep)
+    assert [j.status for j in mgr.jobs.values()] == ["error"] and not [p for p in out.rglob("*") if p.is_file()]
+    assert "nothing was saved" in jobs[0].error or "404" in jobs[0].error
+
+
+def test_of_a_page_only_the_linked_file_counts():
+    link = "https://i.redd.it/ky0b4yvhlo9i1.jpeg"
+    mine = ("https://preview.redd.it/ky0b4yvhlo9i1.jpeg?width=640", "image")
+    pick = lambda url, *items: [it.url for it in core._only_the_linked(url, _page(*items).items)]  # noqa: E731
+    assert pick(link, *JUNK, mine) == [mine[0]]
+    assert pick(link, *JUNK) == [] and pick(link, JUNK[2]) == []
+    assert pick("https://commons.example.org/wiki/File:Red_Boat.jpg", ("https://up.example.org/a/Red_Boat.jpg", "image"), *JUNK[:1]) \
+        == ["https://up.example.org/a/Red_Boat.jpg"]
+    assert pick("https://host.example/view/abc.jpg", ("https://cdn.host.example/9/zz.jpg", "image")) == ["https://cdn.host.example/9/zz.jpg"]
+    assert pick("https://files.example/v/movie.mp4", ("https://cdn.example/x.m3u8", "stream"), *JUNK) == ["https://cdn.example/x.m3u8"]
+    assert len(pick("https://example.org/a-page", *JUNK)) == 3      # a page's link still gets the page's pictures
+
+
+def test_reddits_avatars_and_trackers_are_not_media():
+    from grab.extract import _is_likely_icon_or_tracker
+    for url, _ in JUNK[:2]:
+        assert _is_likely_icon_or_tracker(url, {})
+    assert not _is_likely_icon_or_tracker(JUNK[2][0], {})
+
+
+def test_browser_extract_on_a_file_gets_the_file_and_its_finds_open_no_more_browsers(site, out, monkeypatch):
+    monkeypatch.setattr(core, "extract_media", lambda *a, **k: pytest.fail("no browser needed"))
+    (job,) = run([f"{site}/files/ep1.mp4"], out, deep_extract=True)
+    assert job.status == "done", job.error
+    monkeypatch.setattr(core, "extract_media", lambda *a, **k: _page((f"{site}/files/ep1.mp4", "file"), (f"{site}/files/ep2.mp4", "file")))
+    mgr = Manager(2)
+    run([f"{site}/some-page"], out / "page", mgr=mgr, deep_extract=True, archive=False)
+    kids = [j for j in mgr.jobs.values() if j.parent]
+    assert len(kids) == 2 and not any(j.opts.deep_extract for j in kids)
+
+
 # ---------------------------------------------------------------- polite mode
 
 def test_polite_groups():
@@ -448,3 +502,59 @@ def test_smart_autofix_new_strategies():
     net = ladder("network", stream_job, [])
     assert "ipv4" in net and "ffmpeg_hls" in net and "safari" in net
     assert "ffmpeg_hls" in ladder("format", stream_job, [])
+
+
+# ---------------------------------------------------------------- two files with the same name
+
+@contextlib.contextmanager
+def _two_sites(tmp_path):
+    """Two links to different files that are both called same.bin."""
+    for folder in "ab":
+        (tmp_path / "www" / folder).mkdir(parents=True)
+        (tmp_path / "www" / folder / "same.bin").write_bytes(folder.encode() * 200_000)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(tmp_path / "www")))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield [f"http://127.0.0.1:{srv.server_address[1]}/{folder}/same.bin" for folder in "ab"]
+    finally:
+        srv.shutdown()
+
+
+class _Quiet(SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+
+@pytest.mark.parametrize("aria2", [False, True])
+def test_two_links_with_the_same_file_name_are_both_kept(tmp_path, out, aria2):
+    with _two_sites(tmp_path) as links:
+        for together in (True, False):
+            where = out / str(together)
+            mgr = Manager(4 if together else 1)
+            jobs = run(links, where, mgr=mgr, aria2=aria2, mode="direct", archive=False)
+            assert [j.status for j in jobs] == ["done", "done"], [(j.stage, j.error) for j in jobs]
+            assert [Path(j.files[0]).read_bytes()[:1] for j in jobs] == [b"a", b"b"]
+            assert sorted(p.name for p in where.rglob("*") if p.is_file()) == ["same (2).bin", "same.bin"]
+            assert not list(where.rglob(core.PARTS))
+
+
+@pytest.mark.parametrize("aria2", [False, True])
+def test_a_download_never_goes_over_a_file_with_the_same_name(tmp_path, out, aria2):
+    with _two_sites(tmp_path) as links:
+        out.mkdir()
+        (out / "same.bin").write_bytes(b"mine")
+        (job,) = run(links[:1], out, aria2=aria2, mode="direct", folders="none")
+        assert job.status == "done", job.error
+        assert (out / "same.bin").read_bytes() == b"mine" and Path(job.files[0]).name == "same (2).bin"
+        for archive in (True, False):   # the same link again: that one is there already
+            (again,) = run(links[:1], out, aria2=aria2, mode="direct", folders="none", archive=archive)
+            assert again.status == "skipped" and again.files == job.files, again.error
+        assert sorted(p.name for p in out.iterdir()) == ["same (2).bin", "same.bin"]
+
+
+def test_without_a_history_no_list_of_files_is_written(tmp_path, out, monkeypatch):
+    monkeypatch.setenv("GRAB_STATE_DIR", str(tmp_path / "state"))
+    with _two_sites(tmp_path) as links:
+        for keep in (False, True):
+            run(links[:1], out / str(keep), mgr=Manager(1, keep_history=keep), mode="direct")
+            assert (tmp_path / "state" / "fetched.json").exists() == keep
