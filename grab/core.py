@@ -35,7 +35,8 @@ import urllib.request
 from pathlib import Path
 
 import yt_dlp
-from yt_dlp.utils import DownloadCancelled, parse_bytes, sanitize_filename
+from yt_dlp.postprocessor.embedthumbnail import EmbedThumbnailPP
+from yt_dlp.utils import DownloadCancelled, PostProcessingError, parse_bytes, sanitize_filename
 
 from .browser import _parse_netscape_cookies
 from .safety import (
@@ -55,6 +56,7 @@ from .safety import (
     write_private,
 )
 from .extract import (
+    THUMB_ONLY,
     ExtractedItem,
     ExtractionResult,
     _filename_from_cd,
@@ -62,6 +64,7 @@ from .extract import (
     extract_google_drive_confirm,
     extract_media,
     is_threads_url,
+    is_video_link,
     missing_media_ext,
     not_media_reason,
     resolve_file_host,
@@ -274,7 +277,7 @@ _LOGIN_HINTS = ("sign in", "log in", "login", "logged-in", "authenticat", "cooki
 def needs_login(msg: str) -> bool:
     """Would picking a logged-in browser probably fix this error?"""
     m = (msg or "").lower()
-    if classify(m) == "gone" and "instagram" not in m:
+    if classify(m) == "captcha" or (classify(m) == "gone" and "instagram" not in m):
         return False
     return any(k in m for k in _LOGIN_HINTS) and not cookie_problem(m)
 
@@ -478,6 +481,7 @@ class Job:
             "finished": self.finished, "mode": self.opts.mode, "opts_watch": self.opts.watch,
             "cookies_browser": self.opts.cookies_browser,
             "needs_login": self.status == "error" and needs_login(self.error),
+            "needs_human": self.status == "error" and classify(self.error) == "captcha",
             "cookie_problem": cookie_problem(self.error) if self.status == "error" else "",
             "elapsed": ((self.finished or time.time()) - self.started) if self.started else None,
         }
@@ -960,6 +964,7 @@ _WRAPPERS = {
     "slack-redir.net": ("url",),
     "t.umblr.com": ("z",),
     "href.li": (),
+    "duckduckgo.com": ("uddg",),       # duckduckgo.com/l/?uddg=...
 }
 _WRAPPER_PATHS = ("/media", "/url", "/l.php", "/redirect", "/linkfilter", "/away.php", "/away", "/link", "/")
 _SOCIAL_MIRRORS = {
@@ -990,7 +995,62 @@ _SOCIAL_MIRRORS = {
 }
 
 
-def unwrap_url(url: str, _depth: int = 0) -> str:
+# Parameters that only tell a site who shared a link, from where and in which campaign.
+_TRACKERS = re.compile(
+    r"^(utm_\w+|hsa_\w+|(pk|mtm|piwik|matomo)_(campaign|kwd|keyword|source|medium|content|cid|group|placement)|fbclid|gclid|gclsrc|dclid|"
+    r"gbraid|wbraid|msclkid|twclid|ttclid|yclid|ysclid|li_fat_id|epik|igsh|igshid|mibextid|mc_[ce]id|mkt_tok|_hsenc|_hsmi|__hs\w+|"
+    r"vero_id|vero_conv|oly_enc_id|oly_anon_id|_openstat|wickedid|rb_clickid|srsltid|_ga|_gl|_branch_match_id|_branch_referrer|"
+    r"__twitter_impression|ref_src|ref_url|s_cid|ncid|cmpid|spm)$", re.I)
+_SITE_TRACKERS = {  # names that mean something else on other sites
+    "youtube.com": "si feature pp ab_channel source_ve_path embeds_referring_euri embeds_referring_origin cbrd ucbcb",
+    "youtu.be": "si feature pp",
+    "x.com": "s t cxt", "twitter.com": "s t cxt",
+    "instagram.com": "ig_rid ig_mid",
+    "threads.net": "xmt slof", "threads.com": "xmt slof",
+    "tiktok.com": "_r _t _d is_from_webapp is_copy_url sender_device sender_web_id web_id share_app_id share_link_id share_item_id "
+                  "share_iid sec_uid sec_user_id social_sharing tt_from u_code ug_source ug_btm refer referer_url referer_video_id "
+                  "enter_method sharer_language",
+    "facebook.com": "rdid share_url __tn__ __xts__[0] __cft__[0] sfnsn paipv eav extid wtsid refsrc fref hc_ref notif_id notif_t ref",
+    "reddit.com": "share_id rdt ref ref_source ref_campaign correlation_id $deep_link",
+    "spotify.com": "si nd", "soundcloud.com": "si",
+    "twitch.tv": "tt_content tt_medium tt_campaign",
+    "vimeo.com": "share fl fe",
+    "linkedin.com": "trk trackingid lipi rcm",
+    "bilibili.com": "spm_id_from from_spmid vd_source share_source share_medium share_plat share_session_id share_tag share_times unique_k",
+}
+_SITE_TRACKERS = {host: frozenset(names.split()) for host, names in _SITE_TRACKERS.items()}
+# A signature covers the whole address: change anything in a link that has one and the server refuses it
+_SIGNED = re.compile(r"(^|[-_])(sig|sign|signature|hmac|policy|token|hash|md5|hdnts|hdnea|hdntl|expires?|exp|oh|oe)$|^x-(amz|goog)-", re.I)
+
+
+def strip_tracking(url: str) -> str:
+    """The link without what only tells the site who shared it (?utm_source=, ?fbclid=, YouTube's ?si=, X's ?s=&t= ...).
+    Everything else stays exactly as it was written, and signed links aren't touched."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        host = p.hostname or ""
+    except ValueError:
+        return url
+    if p.scheme.lower() not in ("http", "https"):
+        return url
+    fragment = "" if re.match(r":~:|utm_|xtor=|at_medium=", p.fragment, re.I) else p.fragment
+    parts = p.query.split("&") if p.query else []
+    names = [urllib.parse.unquote_plus(x.partition("=")[0]) for x in parts]
+    if not any(_SIGNED.search(n) for n in names):
+        own = _SITE_TRACKERS.get(re.sub(r"^(www|m|mobile|old|new|music|open|web|vm|vt|clips|player)\.", "", host.lower()), frozenset())
+        parts = [x for x, n in zip(parts, names) if not (_TRACKERS.match(n) or n.lower() in own)]
+    query = "&".join(parts)
+    if query == p.query and fragment == p.fragment:
+        return url
+    return urllib.parse.urlunsplit(p._replace(query=query, fragment=fragment))
+
+
+def unwrap_url(url: str) -> str:
+    """The link that actually has the media (see _unwrap), without tracking."""
+    return strip_tracking(_unwrap(url))
+
+
+def _unwrap(url: str, _depth: int = 0) -> str:
     """Turn wrapper/redirect/preview/mirror links into the link that actually has the media.
 
     reddit.com/media?url=https%3A%2F%2Fi.redd.it%2Fabc.jpeg  ->  https://i.redd.it/abc.jpeg
@@ -1005,26 +1065,26 @@ def unwrap_url(url: str, _depth: int = 0) -> str:
     host = (p.hostname or "").lower().removeprefix("www.").removeprefix("old.").removeprefix("new.")
     q = urllib.parse.parse_qs(p.query)
     if host == "href.li" and p.query.startswith("http"):
-        return unwrap_url(urllib.parse.unquote(p.query), _depth + 1)
+        return _unwrap(urllib.parse.unquote(p.query), _depth + 1)
     if host.endswith(".safelinks.protection.outlook.com"):
         target = (q.get("url") or [""])[0]
         if re.match(r"^https?://", target):
-            return unwrap_url(target, _depth + 1)
+            return _unwrap(target, _depth + 1)
     if host == "youtube.com" and p.path.startswith("/attribution_link"):
         rel = urllib.parse.unquote((q.get("u") or [""])[0])
         if rel.startswith("/"):
-            return unwrap_url("https://www.youtube.com" + rel, _depth + 1)
+            return _unwrap("https://www.youtube.com" + rel, _depth + 1)
         if re.match(r"^https?://", rel):
-            return unwrap_url(rel, _depth + 1)
+            return _unwrap(rel, _depth + 1)
     if host.startswith("google.") and p.path.startswith("/amp/s/"):
         amp_target = "https://" + p.path[len("/amp/s/"):]
         if p.query:
             amp_target += "?" + p.query
-        return unwrap_url(amp_target, _depth + 1)
+        return _unwrap(amp_target, _depth + 1)
     mirror_target = next((canon for m, canon in _SOCIAL_MIRRORS.items() if host == m or host.endswith("." + m)), None)
     if mirror_target:
         scheme = p.scheme or "https"
-        return unwrap_url(urllib.parse.urlunsplit(p._replace(scheme=scheme, netloc=mirror_target)), _depth + 1)
+        return _unwrap(urllib.parse.urlunsplit(p._replace(scheme=scheme, netloc=mirror_target)), _depth + 1)
     keys = _WRAPPERS.get(host) or (_WRAPPERS.get("google.com") if host.startswith("google.") else None)
     if keys and (p.path.rstrip("/") + "/").startswith(tuple(w.rstrip("/") + "/" for w in _WRAPPER_PATHS)):
         if host == "reddit.com" and not p.path.startswith("/media"):
@@ -1034,7 +1094,7 @@ def unwrap_url(url: str, _depth: int = 0) -> str:
         for k in keys:
             target = (q.get(k) or [""])[0]
             if re.match(r"^https?://", target):
-                return unwrap_url(target, _depth + 1)
+                return _unwrap(target, _depth + 1)
     if host == "preview.redd.it" and re.search(r"\.(jpe?g|png|gif|webp)$", p.path, re.I):
         name = p.path.rsplit("/", 1)[-1].split("-v0-")[-1]  # "some-title-v0-abc123.jpeg" -> "abc123.jpeg"
         return f"https://i.redd.it/{name}"
@@ -1502,6 +1562,7 @@ def _download_item(
                 title_override=title_ov,
                 fallback_url=item.fallback_url,
             )
+            _refuse_pictures(job)
     else:
         run_direct(
             job, mgr,
@@ -1515,6 +1576,19 @@ def _download_item(
 
     if item.archive_id and o.archive and not o.clip and job.status == "done":
         _record_archive(o.out_dir, item.archive_id)
+
+
+def _refuse_pictures(job: Job):
+    """After a video's link was downloaded as a plain file: if a picture came (its thumbnail), that isn't the video."""
+    for f in list(job.files):
+        path = Path(f)
+        if path.is_file():
+            with path.open("rb") as fh:
+                kind = sniff_image_ext(fh.read(64))
+            if kind and kind != "gif":
+                path.unlink()
+                job.files.remove(f)
+                raise RuntimeError(THUMB_ONLY + _tip(THUMB_ONLY))
 
 
 def _download_extracted(job: Job, mgr: Manager | None, res: ExtractionResult) -> None:
@@ -1585,7 +1659,7 @@ def run_job(job: Job, mgr: Manager):
     parse_clip(o.clip)  # a bad time range fails right away with a clear message
     real = unwrap_url(job.url)  # also covers retries of links added before unwrapping existed
     if real != job.url:
-        job.note(f"[grab] unwrapped link: {job.url} -> {real}")
+        job.note(f"[grab] cleaned link: {job.url} -> {real}")
         job.url, job.site = real, site_key(real)
     unranged = strip_byte_range(job.url)
     if unranged != job.url:
@@ -1600,13 +1674,15 @@ def run_job(job: Job, mgr: Manager):
                 job.url, mode=o.mode, cookie_file=cookie_file, referer=o.referer,
                 cancel_event=job.cancel_event, note=job.note,
                 proxy=_proxy_for(job), force_browser=True, upgrade_images=o.upgrade_images,
+                user_agent=_browser_name(o),
             )
         if res.drm and not res.items:
             raise RuntimeError(f"{res.drm} — Grab can't download DRM-protected streams.")
         if res.items:
             job.strategy = "browser extract"
             return _download_extracted(job, mgr, res)
-        raise RuntimeError(res.error or "No downloadable media found in browser extraction")
+        why = res.error or "No downloadable media found in browser extraction"
+        raise RuntimeError(why + (_tip(why) if res.error else ""))
 
     if o.mode == "direct" or (o.mode == "auto" and _ext(job.url) in DIRECT_EXTS):
         return run_direct(job, mgr)
@@ -1617,7 +1693,7 @@ def run_job(job: Job, mgr: Manager):
             res = extract_media(
                 job.url, mode=o.mode, cookie_file=cookie_file, referer=o.referer,
                 cancel_event=job.cancel_event, note=job.note,
-                proxy=_proxy_for(job), upgrade_images=o.upgrade_images,
+                proxy=_proxy_for(job), upgrade_images=o.upgrade_images, user_agent=_browser_name(o),
             )
         if res.items:
             return _download_extracted(job, mgr, res)
@@ -1645,10 +1721,11 @@ def run_job(job: Job, mgr: Manager):
                 res = extract_media(
                     job.url, mode="images", cookie_file=cookie_file, referer=o.referer,
                     cancel_event=job.cancel_event, note=job.note,
-                    proxy=_proxy_for(job), upgrade_images=o.upgrade_images,
+                    proxy=_proxy_for(job), upgrade_images=o.upgrade_images, user_agent=_browser_name(o),
                 )
             if res.items:
                 return _download_extracted(job, mgr, res)
+            err_s = res.error if res.captcha else err_s
             raise RuntimeError(err_s + _tip(err_s)) from None
     if o.mode == "auto" and prefers_gallery(job.url):
         # whole profiles / subreddits / boards: gallery-dl gets every post's photos AND videos
@@ -1676,11 +1753,14 @@ def run_job(job: Job, mgr: Manager):
                     res = extract_media(
                         job.url, mode=o.mode, cookie_file=cookie_file, referer=o.referer,
                         cancel_event=job.cancel_event, note=job.note,
+                        proxy=_proxy_for(job), upgrade_images=o.upgrade_images, user_agent=_browser_name(o),
                     )
                 if res.drm and not res.items:
                     raise RuntimeError(f"{res.drm} — Grab can't download DRM-protected streams.") from None
                 if res.items:
                     return _download_extracted(job, mgr, res)
+                if res.captcha or res.thumb_only:
+                    raise RuntimeError(res.error + _tip(res.error)) from None
                 raise RuntimeError(f"gallery-dl: {gdl_first}\nyt-dlp: {yt_second}" + _tip(gdl_first + " " + yt_second)) from None
 
     try:
@@ -1694,6 +1774,8 @@ def run_job(job: Job, mgr: Manager):
         if not o.smart and (o.mode in ("video", "audio") or o.clip) and classify(yt_err) != "novideo":
             raise RuntimeError(yt_err + _tip(yt_err)) from None
         job.note(f"yt-dlp: {yt_err}")
+        if "video's thumbnail" in yt_err and "." + _ext(job.url) in _VIDEO_COMPAT_EXTS:
+            raise RuntimeError(yt_err + _tip(yt_err)) from None  # the file itself is a picture: gallery-dl would just save it
 
     # yt-dlp found no video -> image/gallery post?
     gdl_err = ""
@@ -1710,7 +1792,7 @@ def run_job(job: Job, mgr: Manager):
     # Direct raw file (when not restricted to video/audio/clip slicing).
     if o.mode not in ("video", "audio") and not o.clip:
         ctype = _content_type(job.url, o)
-        if ctype and "html" not in ctype:
+        if ctype and "html" not in ctype and not (ctype.startswith("image/") and is_video_link(job.url)):
             return run_direct(job, mgr)
 
     # Universal HTML / JS / iframe / headless Chromium CDP extraction fallback.
@@ -1720,9 +1802,11 @@ def run_job(job: Job, mgr: Manager):
         res = extract_media(
             job.url, mode=o.mode, cookie_file=cookie_file, referer=o.referer,
             cancel_event=job.cancel_event, note=job.note,
-            proxy=_proxy_for(job), upgrade_images=o.upgrade_images,
+            proxy=_proxy_for(job), upgrade_images=o.upgrade_images, user_agent=_browser_name(o),
         )
     if res.is_direct_content:
+        if (o.mode == "video" or is_video_link(job.url)) and all(it.kind == "image" for it in res.items):
+            raise RuntimeError(THUMB_ONLY + _tip(THUMB_ONLY))
         if not o.smart and (o.mode in ("video", "audio") or o.clip):
             raise RuntimeError(yt_err + _tip(yt_err)) from None
         if not o.clip and o.mode != "audio":
@@ -1737,6 +1821,8 @@ def run_job(job: Job, mgr: Manager):
     if res.items and not (o.clip and all(it.kind in ("file", "image") for it in res.items)):
         return _download_extracted(job, mgr, res)
 
+    if res.captcha or res.thumb_only:
+        raise RuntimeError(res.error + _tip(res.error))
     lines = [f"yt-dlp: {yt_err}"] + ([f"gallery-dl: {gdl_err}"] if gdl_err else [])
     raise RuntimeError("\n".join(lines) + _tip(yt_err + " " + gdl_err))
 
@@ -1748,12 +1834,14 @@ def run_job(job: Job, mgr: Manager):
 
 def classify(msg: str) -> str:
     m = msg.lower()
+    if "captcha" in m or "verify you are human" in m:
+        return "captcha"
     if "not a bot" in m:  # YouTube's bot check: another player often gets past it, else a login does
         return "bot"
     if any(k in m for k in ("sign in", "login", "log in", "authenticat", "cookies", "private video", "members-only",
                             "age-restricted", "confirm your age", "inappropriate for some users")):
         return "login"
-    if any(k in m for k in ("unsupported url", "no video", "no media", "there's no video", "no downloadable")):
+    if any(k in m for k in ("its thumbnail", "video's thumbnail", "unsupported url", "no video", "no media", "there's no video", "no downloadable")):
         return "novideo"
     if any(k in m for k in ("requested format", "format is not available", "ffmpeg", "postprocessing", "merging",
                             "conversion failed", "invalid data found")):
@@ -1774,6 +1862,12 @@ def _tip(msg: str) -> str:
         return "\nTip: Instagram only shows profiles to logged-in users - choose your browser under 'Logged-in cookies' (you must be logged in to Instagram there)."
     if ("[reddit]" in m and "blocked" in m) or ("[twitter]" in m and ("unavailable" in m or "authoriz" in m or "login" in m)):
         return "\nTip: this site blocks logged-out downloads from your network - choose your browser under 'Logged-in cookies' (you must be logged in to the site there)."
+    if kind == "captcha":
+        return ("\nTip: open the page in your browser and solve the check there, then press Grab's button on that page (with "
+                "'Share my logins with Grab' on, so the site knows it's you).")
+    if "its thumbnail" in m or "video's thumbnail" in m:
+        return ("\nTip: open the page in your browser, play the video, then press Grab's button there. If it's the picture you "
+                "want, choose 'Images'.")
     if kind == "login":
         return "\nTip: this needs you logged in - pick your browser under 'Logged-in cookies' (CLI: -c chrome)."
     if kind == "gone":
@@ -1858,6 +1952,7 @@ def ladder(kind: str, job: Job, tried: list[str]) -> list[str]:
     ff_hls = "ffmpeg_hls" if (FFMPEG and is_stream_url) else None
     order = {
         "network": ["gentle", yt, "impersonate", "ipv4", ff_hls, switch_dl, "safari", "simple"],
+        "captcha": ["impersonate"],  # some checks only look at how the program connects; the rest is for you to solve
         "bot": [],  # other YouTube players only offer 360p without a login; the fix is a browser login
         "format": ["simple", yt, ff_hls, "impersonate"],
         "other": ["gentle", yt, "impersonate", ff_hls, "ipv4"],
@@ -1865,6 +1960,23 @@ def ladder(kind: str, job: Job, tried: list[str]) -> list[str]:
     if split_headers(o.headers)[1]:  # tokens only travel through yt-dlp's own, host-scoped requests
         order = [s for s in order if s not in ("aria2", "ffmpeg_hls", "impersonate", "safari")]
     return [s for s in order if s and s not in tried]
+
+
+class _CoverPP(EmbedThumbnailPP):
+    """Puts the thumbnail in the video as its cover. Where that can't be done (WebM, AVI...) the video is still fine:
+    only the loose picture goes, instead of the download counting as failed and starting over."""
+
+    def run(self, info):
+        def pictures():
+            return {t["filepath"] for t in info.get("thumbnails") or [] if t.get("filepath")}
+        converted = {f for f in (str(Path(p).with_suffix(".png")) for p in pictures()) if not os.path.exists(f)}
+        try:
+            return super().run(info)
+        except (PostProcessingError, OSError) as e:
+            self.to_screen(f"No cover in this file: {e}")
+            loose = (pictures() | converted) - {info.get("filepath")}
+            self._delete_downloaded_files(*(f for f in loose if os.path.isfile(f)), info=info)
+            return [], info
 
 
 def run_ytdlp_smart(job: Job, mgr: Manager):
@@ -1963,6 +2075,11 @@ def _headers(o: Options) -> dict:
         p = urllib.parse.urlparse(o.referer)
         h.setdefault("Origin", f"{p.scheme}://{p.netloc}")
     return h
+
+
+def _browser_name(o: Options) -> str:
+    """The User-Agent the browser extension sent along, or ""."""
+    return next((v for k, v in (o.headers or {}).items() if k.lower() == "user-agent"), "")
 
 
 def _content_type(url: str, o: Options) -> str:
@@ -2121,6 +2238,15 @@ def _progress(job: Job, d: dict):
         if info.get("title") and (not job.title or not job.thumbnail):
             _meta(job, info)
     elif d["status"] == "finished":
+        # Before ffmpeg touches it: a thumbnail sent instead of the video would become a "video" of one frame.
+        # ("elapsed": it was downloaded just now; a file that was there already isn't looked at)
+        got = Path(d.get("filename") or "")
+        if "elapsed" in d and got.is_file():
+            with got.open("rb") as f:
+                bad = not_media_reason("video.mp4", f.read(4096), got.stat().st_size) if info.get("vcodec") != "none" else ""
+            if "thumbnail" in bad:
+                got.unlink()
+                raise RuntimeError(bad)
         job.progress = 100.0
         job.stage = "processing"
 
@@ -2395,7 +2521,11 @@ def run_ytdlp(
             params["http_headers"] = merged_hdrs
         if disable_archive:
             params.pop("download_archive", None)
+        covers = [p for p in params.get("postprocessors") or [] if p.get("key") == "EmbedThumbnail"]
+        params["postprocessors"] = [p for p in params.get("postprocessors") or [] if p not in covers]
         with ScopedYoutubeDL(params, scoped_groups=groups) as ydl:
+            if covers:
+                ydl.add_post_processor(_CoverPP(ydl))
             info = ydl.extract_info(fetch_url, download=False, process=False)
             if info is None:
                 if job.status == "skipped":  # yt-dlp found it in the download archive
@@ -2458,11 +2588,13 @@ def run_ytdlp(
 # gallery-dl
 # ---------------------------------------------------------------------------
 
-def gallery_filter_args(o: Options) -> list[str]:
+def gallery_filter_args(o: Options, url: str = "") -> list[str]:
     """Photos-only / videos-only. (gallery-dl's --range counts what passes this filter, so every
     run over the same source - including the watch list's first-check setup - must use the same one.)"""
     if o.media == "images":
         return ["--filter", "extension in ('jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'heic', 'bmp', 'tif', 'tiff')"]
+    if o.mode == "auto" and is_video_link(url):  # a video's own page: its cover is not the download
+        return ["--filter", "extension not in ('jpg', 'jpeg', 'png', 'webp', 'avif', 'heic')"]
     if o.media == "videos":
         return ["--filter", "extension in ('mp4', 'webm', 'mov', 'm4v', 'mkv', 'avi', 'flv', 'ts', 'm3u8')"]
     return []
@@ -2482,7 +2614,7 @@ def run_gallery(job: Job, gentle: bool = False):
         cmd += ["--range", o.items]
     elif o.scan:
         cmd += ["--range", f"1-{o.scan}"]
-    cmd += gallery_filter_args(o)
+    cmd += gallery_filter_args(o, job.url)
     if o.watch:
         cmd += ["--abort", "15"]  # newest first: after 15 already-downloaded files in a row, nothing older is new
     if o.archive:
@@ -2550,7 +2682,7 @@ def _gallery_proc(job: Job, cmd: list[str]):
     if job.cancel_event.is_set():
         raise DownloadCancelled()
     if not job.files and not skipped:
-        msg = next((l for l in reversed(err_lines) if "error" in l.lower()), err_lines[-1] if err_lines else f"exit {rc}")
+        msg = next((l for l in reversed(err_lines) if "error" in l.lower()), err_lines[-1] if err_lines else f"exit {rc}" if rc else "nothing to download there")
         raise RuntimeError(re.sub(r"^\[[^\]]+\]\[error\]\s*", "", msg))
     job.status = "skipped" if not job.files else "done"
     job.stage = "already downloaded" if not job.files else (f"{skipped} already had" if skipped else "")
@@ -2932,7 +3064,8 @@ def _write_http_stream(
 
     name = _pick_download_name(raw_name or job.opts.filename, final_url or job.url, job.title or "", ctype)
     dest = out / name
-    if dest.exists():
+    half = dest.with_name(dest.name + ".aria2")   # aria2c's note next to a file it didn't finish
+    if dest.exists() and not half.exists():
         job.status, job.stage = "skipped", "already downloaded"
         return None
     job.total = total
@@ -2957,6 +3090,9 @@ def _write_http_stream(
                 if total:
                     job.progress = done * 100.0 / total
                     job.eta = int((total - done) / job.speed) if job.speed else None
+        if total and done < total:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"content too short: the connection ended after {done * 100 // total}% of the file")
         with open(tmp, "rb") as f:
             head = f.read(4096)
         low_head = head.lstrip().lower()
@@ -2976,12 +3112,15 @@ def _write_http_stream(
                 tmp.unlink(missing_ok=True)
                 job.status, job.stage = "skipped", "already downloaded"
                 return None
-        tmp.rename(dest)
+        os.replace(tmp, dest)
+        half.unlink(missing_ok=True)
         job.files.append(str(dest))
         job.status, job.progress, job.stage = "done", 100.0, ""
-    except Exception:
-        if job.cancel_event.is_set() and not job.pause_requested:
+    except Exception as e:
+        if not job.pause_requested:
             tmp.unlink(missing_ok=True)
+        if "curl: (18)" in str(e):   # curl's own words for a connection that ended too early
+            raise RuntimeError("content too short: the connection ended before the whole file arrived") from None
         raise
     return None
 
@@ -3070,6 +3209,8 @@ def _direct_http(
                 cd = resp.headers.get("Content-Disposition", "") or resp.headers.get("content-disposition", "")
                 raw_name = _filename_from_cd(cd)
                 total = int(resp.headers.get("Content-Length") or resp.headers.get("content-length") or 0) or None
+                if (resp.headers.get("Content-Encoding") or "identity").lower() != "identity":
+                    total = None  # that's the size of the packed file; what arrives here is unpacked
                 ctype = resp.headers.get("Content-Type", "") or resp.headers.get("content-type", "")
                 nxt = _write_http_stream(job, out, raw_name, total, ctype, resp.iter_content(), final_url=resp.url)
                 if not nxt or nxt == cur:

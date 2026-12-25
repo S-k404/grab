@@ -111,6 +111,58 @@ class ExtractionResult:
     is_direct_content: bool = False
     status: int = 0
     error: str = ""
+    captcha: bool = False       # the site showed a "prove you're human" page instead of the real one
+    thumb_only: bool = False    # there is a video here, but all that was found of it is its picture
+    posters: set[str] = field(default_factory=set)  # the pictures that stand for a video on this page
+
+
+CAPTCHA = "This site asks you to prove you're human (a captcha), so nothing was saved."
+THUMB_ONLY = "There is a video here, but Grab only found its thumbnail, so nothing was saved."
+
+_WALL_TITLE_RE = re.compile(r"<title[^>]*>\s*(?:just a moment\b|attention required!|verify(?:ing)? (?:that )?you(?:'re| are) (?:a )?human|"
+                            r"are you (?:a )?(?:robot|human)|robot check|security check\s*<|captcha\s*<|access to this page has been denied|"
+                            r"ddos-guard|pardon our interruption)", re.IGNORECASE)
+_WALL_RE = re.compile(r"_cf_chl_opt|/cdn-cgi/challenge-platform/[^\"']*orchestrate|geo\.captcha-delivery\.com|px-captcha|"
+                      r"_Incapsula_Resource|sucuri_cloudproxy_js|awsWafCookieDomainList", re.IGNORECASE)
+_CAPTCHA_RE = re.compile(r"cf-turnstile|challenges\.cloudflare\.com|h-captcha|hcaptcha\.com|g-recaptcha|recaptcha/(?:api|enterprise)\.js|"
+                         r"captcha|unusual traffic|verify (?:that )?you(?:'re| are) (?:a )?human", re.IGNORECASE)
+
+
+def captcha_wall(status: int, headers: dict | None, html: str) -> bool:
+    """Is this a "prove you're human" page instead of the one that was asked for? A captcha *on* a normal page (under
+    a comment form, say) doesn't count: that page has its content."""
+    if str((headers or {}).get("cf-mitigated") or "").lower() == "challenge":
+        return True
+    head = (html or "")[:300_000]
+    if not head:
+        return False
+    if _WALL_TITLE_RE.search(head):
+        return True
+    refused = status in (401, 403, 405, 429, 503)
+    return bool((refused or len(head) < 20_000) and _WALL_RE.search(head)) or bool(refused and _CAPTCHA_RE.search(head))
+
+
+_VIDEO_PAGE_RE = re.compile(r"(?:^|[/_.-])(?:watch|videos?|clips?|reels?|shorts|embed)(?:/[^/]|[-_]?\d{3,}|\.(?:php|html?|aspx?)$)", re.IGNORECASE)
+
+
+def is_video_link(url: str) -> bool:
+    """Does the address alone say "a video's own page"? (/watch?v=..., /video/123, /reel/...; the extension's
+    videoAddress() has the same idea.) Not a picture's or a file's own address."""
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    host = (p.hostname or "").lower().removeprefix("www.").removeprefix("m.")
+    if p.scheme not in ("http", "https") or _ext_of(url) in _IMAGE_EXTS:
+        return False
+    if host == "youtu.be":
+        return len(p.path) > 5
+    if host == "vimeo.com" and re.match(r"/\d+", p.path):
+        return True
+    if host.endswith("reddit.com") or "/wiki/" in p.path:   # r/videos is a name, not a video
+        return False
+    return bool(_VIDEO_PAGE_RE.search(p.path)
+                or (re.search(r"/(?:watch|videos?|clip)/?$", p.path, re.IGNORECASE) and re.search(r"(?:^|&)(?:v|id|video|clip)=", p.query)))
 
 
 def _host_of(url: str) -> str:
@@ -260,6 +312,8 @@ def not_media_reason(name: str, head: bytes, size: int) -> str:
         return ""
     if size == 0:
         return "The server sent an empty file (the link may have expired, or the site only gives it to the browser)"
+    if ext in _VIDEO_EXTS and sniff_image_ext(head) not in ("", "gif"):
+        return "The server sent a picture (the video's thumbnail) instead of the video"
     if sniff_media_ext(head) or sniff_image_ext(head) or head[:4] == b"RIFF":
         return ""
     text = head.lstrip()[:200]
@@ -565,6 +619,7 @@ def fetch_page_curl(
     referer: str = "",
     timeout: float = 15.0,
     proxy: str = "",
+    user_agent: str = "",
 ) -> tuple[str, int, dict, str, bool, str]:
     """Fetch *url* with Chrome TLS impersonation, bailing early on non-HTML binary streams."""
     sess = cf_requests.Session(impersonate="chrome")
@@ -577,6 +632,8 @@ def fetch_page_curl(
     hdrs = dict(_CHROME_HEADERS)
     if referer:
         hdrs["Referer"] = referer
+    if user_agent:
+        hdrs["User-Agent"] = user_agent
     proxies = {"http": proxy, "https": proxy} if proxy else None
     try:
         resp = sess.get(url, headers=hdrs, timeout=timeout, stream=True, allow_redirects=True, proxies=proxies)
@@ -1198,6 +1255,12 @@ def extract_from_html(
     res = ExtractionResult(url=url, title=_best_page_title(html, meta, title_hint))
     seen: set[str] = set()
     iframes: list[str] = []
+    # A page about one video, and a page that has a video among other things. Their thumbnails are never the download.
+    video_page = is_video_link(url) or any(v.lower().startswith("video") for v in meta.get("og:type", [])) \
+        or any(v.lower() == "player" for v in meta.get("twitter:card", []))
+    has_video = video_page or any(k.startswith("og:video") for k in meta)
+    posters = [v for k in ("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src", "thumbnailurl")
+               for v in meta.get(k, [])]
 
     def add_iframe(raw_src: str):
         u = _clean_escaped_url(raw_src, base_url)
@@ -1232,6 +1295,13 @@ def extract_from_html(
                 stack.extend(node)
             elif isinstance(node, dict):
                 t = str(node.get("@type") or "").lower()
+                if "video" in t:
+                    has_video = True
+                    for pic in (node.get("thumbnailUrl"), node.get("thumbnail"), node.get("image")):
+                        for one in pic if isinstance(pic, list) else [pic]:
+                            one = (one.get("contentUrl") or one.get("url")) if isinstance(one, dict) else one
+                            if isinstance(one, str):
+                                posters.append(one)
                 c_url = node.get("contentUrl") or ""
                 if c_url and isinstance(c_url, str):
                     kind = "audio" if "audio" in t else ("image" if "image" in t else "video")
@@ -1254,6 +1324,9 @@ def extract_from_html(
         tag = (m.group(1) or m.group(4) or "video").lower()
         attrs = _parse_attrs(m.group(2) or m.group(5) or "")
         inner = m.group(3) or ""
+        if tag == "video":
+            has_video = True
+            posters += [attrs[k] for k in ("poster", "data-poster") if attrs.get(k)]
         cands: list[tuple[tuple[int, int, int], str, str]] = []
         for attr_name in (
             "src", "data-src", "data-hls", "data-hls-url", "data-dash-url", "data-mp4", "data-mp4-url",
@@ -1412,8 +1485,18 @@ def extract_from_html(
                 add_item(u, kind, link_title)
 
     # 7. Page images: always extracted in image mode, or when no video/stream/audio/file was found on the page
-    if want_images or not res.items:
+    if has_video and not want_images:
+        for raw in posters:
+            if u := _clean_escaped_url(raw, base_url):
+                res.posters |= {u, upgrade_image_url(u) or u}
+        if video_page:
+            res.items = [it for it in res.items if it.kind != "image"]
+        res.thumb_only = not res.items
+    if want_images or (not res.items and not video_page):
         for img_item in _extract_images_from_html(html, base_url, title=res.title, meta=meta, upgrade=upgrade_images):
+            if img_item.url in res.posters or img_item.fallback_url in res.posters:
+                continue
+            res.thumb_only = False
             if img_item.url not in seen:
                 seen.add(img_item.url)
                 res.items.append(img_item)
@@ -1517,6 +1600,7 @@ def _merge_sniff_result(
         ))
 
     # 3. Rendered DOM & GraphQL JSON bodies
+    video_page = not want_images and is_video_link(url)
     if sniff.html:
         dom_res, _iframes, _dyn = extract_from_html(
             sniff.url or url, sniff.html, title_hint=best_title,
@@ -1524,6 +1608,8 @@ def _merge_sniff_result(
         )
         if not _is_good_title(res.title) and dom_res.title:
             res.title = dom_res.title
+        res.posters |= dom_res.posters
+        video_page = video_page or dom_res.thumb_only
         # If CDP already captured live manifests/media, only supplement with other streams (unless image mode)
         have_network = any(it.kind in ("stream", "video", "audio") for it in res.items)
         for it in dom_res.items:
@@ -1560,14 +1646,14 @@ def _merge_sniff_result(
                 ))
 
     # 4. Rendered high-res DOM images (in image mode or when no video/stream was found)
-    if want_images or not any(it.kind in ("stream", "video", "audio") for it in res.items):
+    if want_images or not (video_page or any(it.kind in ("stream", "video", "audio") for it in res.items)):
         for im in getattr(sniff, "images", None) or []:
             orig = _clean_escaped_url(im.get("url") or "", sniff.url or url)
             if not orig or _is_likely_icon_or_tracker(orig, {}):
                 continue
             upgraded = upgrade_image_url(orig) if upgrade_images else None
             final = upgraded or orig
-            if final in seen or orig in seen:
+            if final in seen or orig in seen or (not want_images and (final in res.posters or orig in res.posters)):
                 continue
             seen.add(final)
             seen.add(orig)
@@ -1582,8 +1668,18 @@ def _merge_sniff_result(
             ))
 
     res.items = _rank_and_collapse_videos(res.items)
+    if video_page and not any(it.kind != "image" for it in res.items):
+        res.items, res.thumb_only = [], True
+    if not any(it.kind in ("stream", "video", "audio") for it in res.items) and captcha_wall(0, None, sniff.html):
+        res.items, res.captcha = [], True
     if sniff.drm and not res.items:
         res.drm = sniff.drm
+    return _explained(res)
+
+
+def _explained(res: ExtractionResult) -> ExtractionResult:
+    if not res.items and not res.error:
+        res.error = CAPTCHA if res.captcha else THUMB_ONLY if res.thumb_only else ""
     return res
 
 
@@ -1872,6 +1968,7 @@ def extract_media(
     proxy: str = "",
     force_browser: bool = False,
     upgrade_images: bool = True,
+    user_agent: str = "",
 ) -> ExtractionResult:
     """Universal extractor combining curl_cffi TLS, file hosts, static/packed HTML/JS mining, 2-hop iframes, and headless CDP sniffing."""
     want_images = mode == "images"
@@ -1880,8 +1977,9 @@ def extract_media(
     if is_threads_url(url) and not force_browser:
         return extract_threads(url, cookie_file=cookie_file, cancel_event=cancel_event, allow_browser=allow_browser, note=note)
 
+    # A pass you got by solving a site's captcha in your browser only counts together with that browser's name
+    hdrs = {k: v for k, v in (("Referer", referer), ("User-Agent", user_agent)) if v} or None
     if force_browser and allow_browser:
-        hdrs = {"Referer": referer} if referer else None
         sniff = sniff_page(url, cookie_file=cookie_file, headers=hdrs, cancel_event=cancel_event, note=note, proxy=proxy)
         res = _merge_sniff_result(
             ExtractionResult(url=url), sniff, url,
@@ -1894,11 +1992,14 @@ def extract_media(
     target_url = rewritten or url
 
     final_url, status, r_hdrs, html, is_direct, cookies_text = fetch_page_curl(
-        target_url, cookie_file=cookie_file, referer=referer, proxy=proxy,
+        target_url, cookie_file=cookie_file, referer=referer, proxy=proxy, user_agent=user_agent,
     )
     if is_direct:
         return _direct_result(final_url, status, r_hdrs, cookies_text)
 
+    wall = captcha_wall(status, r_hdrs, html)
+    if wall and note:
+        note("[grab] the site shows a captcha page")
     if status in (404, 410):
         return ExtractionResult(url=final_url, status=status, error=f"HTTP Error {status}")
 
@@ -1931,16 +2032,18 @@ def extract_media(
         if res.items:
             return res
 
-    if html:
+    if html and not wall:   # (a captcha page's logos and pictures aren't what you asked for)
         res, iframes, has_dynamic = extract_from_html(
             final_url, html, want_images=want_images, upgrade_images=upgrade_images,
         )
         res.cookies_text = cookies_text
         res.status = status
         res.items = _filter_by_mode(res.items, mode)
+        if is_video_link(url) and not want_images and res.items and all(it.kind == "image" for it in res.items):
+            res.items, res.thumb_only = [], True   # (the link was redirected to a page that doesn't look like one)
 
     # Host-specific HTML/API resolvers (Google Drive virus-scan confirm, MediaFire, Yandex, Pixeldrain album, Archive.org, meta-refresh)
-    if (not res.items or "drive.usercontent.google.com" in final_url) and status < 400:
+    if (not res.items or "drive.usercontent.google.com" in final_url) and status < 400 and not wall:
         host_res = _resolve_host_or_redirect(url, final_url, html, cookie_file)
         if host_res and host_res.items:
             host_res.cookies_text = host_res.cookies_text or cookies_text
@@ -2018,10 +2121,9 @@ def extract_media(
     need_browser = (
         allow_browser
         and (not res.items or (only_images and not want_images and bool(iframes)))
-        and (has_dynamic or status in (0, 403, 429, 503))
+        and (has_dynamic or wall or res.thumb_only or status in (0, 403, 429, 503))
     )
     if need_browser:
-        hdrs = {"Referer": referer} if referer else None
         sniff = sniff_page(url, cookie_file=cookie_file, headers=hdrs, cancel_event=cancel_event, note=note, proxy=proxy)
         sniff_res = _merge_sniff_result(
             ExtractionResult(url=final_url, title=res.title, cookies_text=res.cookies_text),
@@ -2033,7 +2135,11 @@ def extract_media(
             if only_images and any(it.kind in ("stream", "video", "audio") for it in sniff_res.items):
                 sniff_res.items = [it for it in sniff_res.items if it.kind in ("stream", "video", "audio")]
             res = sniff_res
-        elif sniff_res.drm and not res.items:
+        elif not res.items:
             res.drm = sniff_res.drm
+            res.thumb_only = res.thumb_only or sniff_res.thumb_only
+            res.captcha = sniff_res.captcha   # (some checks let a browser through by themselves)
+            wall = wall and (sniff_res.captcha or not sniff.html)
 
-    return res
+    res.captcha = not res.items and (wall or res.captcha)
+    return _explained(res)

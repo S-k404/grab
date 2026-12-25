@@ -149,6 +149,18 @@ body { margin: 0; padding: 16px; display: grid; grid-template-columns: repeat(3,
 <div class="tile" id="bg"></div>
 <div class="box" id="text"><p>Just text.</p></div>
 </body></html>""")
+    (root / "watch").mkdir()
+    (root / "watch/ep1.html").write_text("""<!doctype html><html><head><title>Episode 1</title></head><body>
+<video src="/files/ep1.mp4" controls></video></body></html>""")
+    # videos and their thumbnails: one that can be read, two that can't, and an article with a player among its photos
+    (root / "cover_webm.html").write_text("""<!doctype html><html><head><title>Webm With Cover</title><meta property="og:image" content="/files/pics/wide.jpg">
+<script type="application/ld+json">{"@type": "VideoObject", "name": "Webm With Cover", "thumbnailUrl": "/files/pics/wide.jpg", "contentUrl": "/files/vp9.webm"}</script>
+</head><body><video src="/files/vp9.webm" poster="/files/pics/wide.jpg"></video></body></html>""")
+    (root / "no_source.html").write_text("""<!doctype html><html><head><title>Unreadable Player</title><meta property="og:type" content="video.other">
+<meta property="og:image" content="/files/pics/wide.jpg"></head><body><video poster="/files/pics/wide.jpg"></video><img src="/files/pics/big.png" alt="Next video"></body></html>""")
+    (root / "watch/lost.html").write_text("""<!doctype html><html><head><title>Lost Video</title></head><body><img src="/files/pics/wide.jpg"></body></html>""")
+    (root / "article.html").write_text("""<!doctype html><html><head><title>Photo Story</title><meta property="og:type" content="article"></head><body>
+<video poster="/files/pics/wide.jpg"></video><img src="/files/pics/big.png" alt="One"><img src="/files/pics/large.jpg" alt="Two"></body></html>""")
     # a stand-in for new and old Reddit's posts (the test browser maps www.reddit.com to this site)
     (root / "reddit.html").write_text("""<!doctype html><html><head><title>r/pics</title><style>
 #feed { width: 600px; }
@@ -465,6 +477,38 @@ class _Site(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         self.hits.append(path)
         mode = "normal"
+        if path.startswith("/captcha/"):  # a "prove you're human" page until its cookie is there, then a video's page
+            solved = "human=yes" in (self.headers.get("Cookie") or "")
+            body = (b"<!doctype html><html><head><title>Behind The Check</title></head><body><video src='/files/ep1.mp4' muted></video></body></html>"
+                    if solved else
+                    b"<!doctype html><html><head><title>Just a moment...</title><meta property='og:image' content='/files/pics/big.png'></head>"
+                    b"<body><img src='/files/pics/big.png' width='600' height='400'><p>Verify you are human</p></body></html>")
+            self.send_response(200 if solved else 403)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+            return
+        if path.startswith("/cut/"):  # hangs up after a fifth of the file
+            body = (self.root / "files" / path[len("/cut/"):]).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body[:len(body) // 5])
+            self.close_connection = True
+            return
+        if path.startswith("/picture-as-video/"):  # a video's address that answers with its thumbnail
+            body = (self.root / "files/pics/wide.jpg").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+            return
         if path.startswith("/walled/"):  # looks like a picture, answers with a login page
             body = b"<!doctype html><html><body>Please log in</body></html>"
             self.send_response(200)

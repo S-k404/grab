@@ -7,7 +7,7 @@
 import { classify, explain, parseHls, parseDash, dashHasDrm, dashIsLive, label, loadsVideo, videoPage, siteOf, autoOn, autoWorthy, autoKey, sniffable, sniffKind, pendingSplit } from "./detect.js";
 import { scanPage, scanStreams, mergeScans, pickItems } from "./scan.js";
 import { crawlGuard, crawlBestTitle, crawlScroll, crawlTargets, crawlAim, crawlFrameAt, crawlPlay, crawlPause, crawlDismiss, crawlDlMark, crawlDownloads, crawlTap, crawlNext,
-         crawlLinks, crawlBiggestVideo, crawlRecord, followable, isFalseTabUrl, pageKey, crawlResults, fileLike, dlPath, dlFolder, crawlSettings, longEnough,
+         crawlLinks, crawlBiggestVideo, crawlRecord, crawlCaptcha, followable, isFalseTabUrl, pageKey, crawlResults, fileLike, dlPath, dlFolder, crawlSettings, longEnough,
          pageList, parseEvery, dueChecks, retryable } from "./crawl.js";
 import "./media.js";  // globalThis.grabMedia
 
@@ -1418,6 +1418,32 @@ async function crawlRun(port) {
   }
 }
 
+const CAPTCHA_WAIT = 5 * 60 * 1000;  // how long a crawl waits for you to solve one before it goes on with the next page
+
+/** A captcha instead of the page: only you can solve it, in the crawl's window. true: the real page is there. */
+async function captchaSolved(tabId) {
+  const wall = () => first(inPage(tabId, crawlCaptcha, [], [0])).catch(() => false);
+  if (!(await wall())) return true;
+  await sleep(4000);  // some checks pass by themselves
+  if (!(await wall())) return true;
+  const real = crawl.real;
+  await dbgOff();  // (it is switched on again below)
+  crawl.step = "This site wants a captcha: solve it in the crawl's window, then the crawl goes on";
+  await crawlSave();
+  await refocusCrawl();
+  notify("The crawl needs you", "The site asks to prove you're human. Solve it in the crawl's window and the crawl goes on.");
+  const end = Date.now() + (crawl.captchaWait || CAPTCHA_WAIT);
+  let ok = false;
+  while (!ok && Date.now() < end && !crawl.stop) {
+    await sleep(1500);
+    if (!(await chrome.tabs.get(tabId).catch(() => null))) throw new Error("The crawl's tab was closed");
+    ok = !(await wall());
+  }
+  if (ok) await waitLoaded(tabId);
+  if (real && !crawl.stop) crawl.real = await dbgOn(tabId);
+  return ok;
+}
+
 async function crawlPage(entry, port) {
   const tabId = crawl.tabId;
   crawl.current = entry.url;
@@ -1429,6 +1455,15 @@ async function crawlPage(entry, port) {
     crawl.needsReload = false;
     tab = await goTo(tabId, entry.url);
   } else { tab = await waitLoaded(tabId); await sleep(1500); }
+  if (!(await captchaSolved(tabId))) {
+    if (crawl.stop) return false;
+    const log = { url: entry.url, title: "", clicked: 0, nothing: 0, buttons: 0, browser: 0, grab: 0, recorded: 0, skipped: 0, review: 0, old: 0, failed: [] };
+    crawl.log.push(log);
+    crawl.seen.add(pageKey(entry.url));
+    noteFailed(entry.url, entry.url, "the site wanted a captcha and nobody solved it");
+    return true;
+  }
+  tab = await chrome.tabs.get(tabId);
   if (crawl.real && !dbg.on) crawl.real = await dbgOn(tabId);
   const page = tab.url;
   crawl.tabWindowId = tab.windowId || crawl.tabWindowId || 0;

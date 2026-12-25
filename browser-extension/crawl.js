@@ -689,6 +689,21 @@ export function followable(href, site) {
   return !UNSAFE.test(u.pathname + u.search) && !NOT_PAGE.test(u.pathname);
 }
 
+/**
+ * Is this tab showing a "prove you're human" page instead of the real one? (Injected, so self-contained.) A captcha
+ * on a page that has its content - under a comment form, say - doesn't count. The crawl never clicks one: it waits
+ * for you to solve it.
+ */
+export function crawlCaptcha() {
+  const title = (document.title || "").trim();
+  if (/^(just a moment\b|attention required!|verify(ing)? (that )?you('re| are) (a )?human|are you (a )?(robot|human)|robot check|security check$|captcha$|access to this page has been denied|ddos-guard|pardon our interruption)/i.test(title)) return true;
+  if (document.querySelector("#challenge-form, #challenge-running, #cf-challenge-running, #px-captcha, script[src*='/cdn-cgi/challenge-platform/'][src*='orchestrate'], iframe[src*='captcha-delivery.com']")) return true;
+  const box = document.querySelector(".cf-turnstile, .g-recaptcha, .h-captcha, iframe[src*='challenges.cloudflare.com'], iframe[src*='hcaptcha.com'], iframe[src*='recaptcha']");
+  const words = (document.body?.innerText || "").trim();
+  return !!box && !document.querySelector("video, audio, article, form input[type='password']") && words.length < 600
+    && /human|robot|captcha|verify|unusual traffic|security check/i.test(words + " " + title);
+}
+
 /** The same page however it's written: no #fragment, no tracking parameters, no trailing slash. */
 export function pageKey(href) {
   try {

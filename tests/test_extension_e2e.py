@@ -624,6 +624,30 @@ def test_crawl_scrolls_an_endless_feed_to_the_end_and_skips_short_videos(site, b
         c.close()
 
 
+def test_a_crawl_waits_for_you_to_solve_a_captcha_then_goes_on(site, browser, grab_server, tmp_path):
+    """The crawl never touches the captcha: it says so and waits. Solved, it goes on; ignored, it reports the page."""
+    dbg, sw_target = browser
+    grab_port, _ = grab_server
+    sw = _connect(sw_target, grab_port)
+    b, tab_id = _open_tab(dbg, sw, f"{site}/captcha/film.html")
+    assert sw.js(f"grabCatcher.crawlStart({{tabId: {tab_id}, buttons: false, real: false}})")["ok"]
+    _wait(lambda: "captcha" in (sw.js("grabCatcher.crawlStatus()").get("step") or ""), 40, "the crawl to ask for you")
+    assert sw.js("grabCatcher.crawlStatus()")["clicked"] == 0
+    # "solving" it: the site gives its cookie and shows the page
+    sw.js(f"chrome.cookies.set({{url: '{site}/', name: 'human', value: 'yes'}}).then(() => chrome.tabs.reload({tab_id})).then(() => true)")
+    status = _crawl_done(sw)
+    assert status["step"] == "Done" and status["clicked"] >= 1 and not status.get("failed"), status
+
+    sw.js(f"chrome.cookies.remove({{url: '{site}/', name: 'human'}}).then(() => {{ grabCatcher.crawl.captchaWait = 3000; return true; }})")
+    assert sw.js(f"chrome.tabs.update({tab_id}, {{url: '{site}/captcha/other.html'}}).then(() => true)")
+    _wait(lambda: (lambda t: t["status"] == "complete" and "other" in t["url"])(sw.js(f"chrome.tabs.get({tab_id})")), 20, "the next page")
+    assert sw.js(f"grabCatcher.crawlStart({{tabId: {tab_id}, buttons: false, real: false}})")["ok"]
+    status = _crawl_done(sw)
+    assert status["failed"] == 1 and status["clicked"] == 0, status
+    for c in (b, sw):
+        c.close()
+
+
 def test_crawl_review_list_then_download_and_the_report(site, browser, grab_server, tmp_path):
     """"Show me the list first": nothing downloads until you say so; then the ticked ones download, and the
     report page shows what each page gave."""

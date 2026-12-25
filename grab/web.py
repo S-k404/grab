@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import __version__
 from .core import (BROWSER_NAMES, BROWSERS, IMAGE_FORMATS, MODES, NAMING_STYLES, QUALITIES, USER_AGENT, Manager,
-                   Options, installed_browsers, is_collection, parse_urls, tool_status, unwrap_url)
+                   Options, installed_browsers, is_collection, parse_urls, strip_tracking, tool_status, unwrap_url)
 from .crawls import CrawlTasks
 from .safety import check_proxy, clean_header_pairs, write_private
 from .schedule import Scheduler
@@ -632,7 +632,7 @@ def _ext_add_impl(handler: Handler):
         n.lower() in ("referer", "origin", "authorization", "user-agent", "accept", "accept-language") or n.lower().startswith("x-")))
     captured_ref = next((v for k, v in safe_hdrs.items() if k.lower() == "referer"), "")
     if url != page or captured_ref:  # a raw stream: it needs the real Referer (iframe or page), headers, and page title
-        ref = captured_ref or (page if page.startswith("http") else "")
+        ref = captured_ref or (strip_tracking(page) if page.startswith("http") else "")
         if ref:
             opts.referer = ref
         if url != page:
@@ -643,6 +643,9 @@ def _ext_add_impl(handler: Handler):
             merged.setdefault("User-Agent", ua)  # same browser identity that played it
         if merged:
             opts.headers = merged
+    elif body.get("user_agent") and any(isinstance(c, dict) and c.get("name") == "cf_clearance" for c in raw_cookies or []):
+        # you solved this site's captcha in the browser: the pass it gave only counts together with the browser's name
+        opts.headers = {**(opts.headers or {}), "User-Agent": str(body["user_agent"])[:300]}
     jobs = State.mgr.add([url], opts)
     if body.get("now"):
         for j in jobs:

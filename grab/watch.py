@@ -242,7 +242,7 @@ class Watcher:
 def _baseline_gallery(url: str, o: Options, keep_newest: int = 0) -> int:
     Path(o.out_dir).mkdir(parents=True, exist_ok=True)
     cmd = [core.GALLERY_DL, "--no-download", "--download-archive", os.path.join(o.out_dir, ".grab-gallery.sqlite3"),
-           "--range", f"{keep_newest + 1}-{max(keep_newest + 1, o.scan)}", "-d", o.out_dir, *core.gallery_filter_args(o)]
+           "--range", f"{keep_newest + 1}-{max(keep_newest + 1, o.scan)}", "-d", o.out_dir, *core.gallery_filter_args(o, url)]
     with core.login_for(o) as (cookie_file, browser):
         if browser:
             cmd += ["--cookies-from-browser", f"{browser[0]}:{browser[1]}" if browser[1] else browser[0]]

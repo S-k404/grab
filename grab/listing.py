@@ -78,7 +78,7 @@ def _gallery_json(url: str, o: Options, limit: int) -> tuple[str, str, int]:
         raise RuntimeError("gallery-dl is not installed")
     # --range counts files and --child-range counts linked posts (Imgur albums, Redgifs…): both need a limit
     cmd = [core.GALLERY_DL, "-j", "--range", f"1-{limit}", "--child-range", f"1-{limit}",
-           "-o", f"user-agent={core.USER_AGENT}", *core.gallery_filter_args(o)]
+           "-o", f"user-agent={core.USER_AGENT}", *core.gallery_filter_args(o, url)]
     if o.referer:
         cmd += ["-o", f"headers.Referer={o.referer}"]
     with login_for(o) as (cookie_file, browser):
